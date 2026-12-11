@@ -30,6 +30,7 @@ from fastapi import FastAPI, HTTPException, Request
 from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
+import admin
 import db
 import tracing
 from agent import Agent
@@ -53,6 +54,7 @@ FALLBACK_REPLY = ("Sorry, I'm having trouble right now. "
 
 log = logging.getLogger("server")
 app = FastAPI(title="Maple Grove Dental assistant")
+app.include_router(admin.router)  # /admin: просмотр трейсов, только с ADMIN_PASSWORD
 llm = FallbackLLM(
     primary=LLM(MODEL, reasoning=REASONING, timeout=PRIMARY_TIMEOUT, max_retries=0),
     fallback=LLM(FALLBACK_MODEL, reasoning=FALLBACK_REASONING, timeout=20, max_retries=1),

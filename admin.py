@@ -1,0 +1,149 @@
+"""Админка трейсов (этап 6a): список диалогов и просмотр одного диалога с вызовами тулов.
+
+Только чтение traces.db. Вход по HTTP Basic: логин admin, пароль из ADMIN_PASSWORD.
+Без ADMIN_PASSWORD админка выключена (404), чтобы случайно не открыть её без пароля.
+
+Весь текст пациента экранируется: пациент может прислать <script>, а открывать
+эту страницу будет человек с доступом ко всем диалогам.
+"""
+import html
+import json
+import os
+import secrets
+import sqlite3
+
+from fastapi import APIRouter, Depends, HTTPException
+from fastapi.responses import HTMLResponse
+from fastapi.security import HTTPBasic, HTTPBasicCredentials
+
+import tracing
+
+router = APIRouter(prefix="/admin", include_in_schema=False)
+_basic = HTTPBasic(realm="dental-admin", auto_error=False)
+
+SLOW_SEC = 10  # ход дольше — подсвечиваем
+
+
+def _auth(creds: HTTPBasicCredentials | None = Depends(_basic)) -> None:
+    password = os.getenv("ADMIN_PASSWORD")
+    if not password:
+        raise HTTPException(404)
+    ok = creds is not None and secrets.compare_digest(creds.username, "admin") \
+        and secrets.compare_digest(creds.password.encode(), password.encode())
+    if not ok:
+        raise HTTPException(401, headers={"WWW-Authenticate": 'Basic realm="dental-admin"'})
+
+
+def _query(sql: str, args=()) -> list[sqlite3.Row]:
+    conn = sqlite3.connect(f"file:{tracing.TRACE_DB}?mode=ro", uri=True)  # только чтение
+    conn.row_factory = sqlite3.Row
+    try:
+        return conn.execute(sql, args).fetchall()
+    finally:
+        conn.close()
+
+
+e = lambda v: html.escape(str(v if v is not None else ""))  # noqa: E731
+
+CSS = """
+body{font:14px/1.45 system-ui,sans-serif;margin:24px;color:#1f2a24;background:#f7f5f0}
+h1{font-size:18px;margin:0 0 12px} a{color:#2f5d4a}
+table{border-collapse:collapse;width:100%;background:#fff}
+th,td{border-bottom:1px solid #e2ddd2;padding:6px 8px;text-align:left;vertical-align:top}
+th{font-size:12px;color:#6b746e;font-weight:600}
+form{display:flex;gap:8px;align-items:center;margin-bottom:12px;flex-wrap:wrap}
+input{padding:4px 6px;font:inherit} .num{text-align:right;white-space:nowrap}
+.bad{color:#a3361d;font-weight:600} .warn{color:#8a5a00} .muted{color:#6b746e;font-size:12px}
+.turn{background:#fff;border:1px solid #e2ddd2;border-radius:8px;padding:10px 14px;margin:10px 0}
+.msg{white-space:pre-wrap;margin:4px 0} .who{font-size:12px;color:#6b746e}
+details{margin:4px 0} pre{background:#f4f1ea;padding:8px;overflow-x:auto;font-size:12px;margin:4px 0}
+"""
+
+
+def _page(title: str, body: str) -> HTMLResponse:
+    return HTMLResponse(f"<!DOCTYPE html><html><head><meta charset='utf-8'>"
+                        f"<title>{e(title)}</title><style>{CSS}</style></head>"
+                        f"<body>{body}</body></html>")
+
+
+@router.get("", response_class=HTMLResponse)
+def sessions(day: str = "", q: str = "", errors: bool = False, slow: bool = False,
+             _=Depends(_auth)) -> HTMLResponse:
+    where, args = [], []
+    if day:
+        where.append("ts LIKE ?")
+        args.append(f"{day}%")
+    if q:
+        where.append("session_id IN (SELECT session_id FROM turns WHERE user_msg LIKE ? OR reply LIKE ?)")
+        args += [f"%{q}%", f"%{q}%"]
+    having = []
+    if errors:
+        having.append("errors > 0")
+    if slow:
+        having.append(f"max_latency > {SLOW_SEC}")
+    sql = f"""
+        SELECT session_id, clinic_id, MIN(ts) AS started, COUNT(*) AS turns,
+               SUM(cost) AS cost, MAX(latency) AS max_latency, SUM(fallbacks) AS fallbacks,
+               SUM(error IS NOT NULL) AS errors,
+               (SELECT user_msg FROM turns f WHERE f.session_id = t.session_id
+                ORDER BY turn_no LIMIT 1) AS first_msg
+        FROM turns t
+        {"WHERE " + " AND ".join(where) if where else ""}
+        GROUP BY session_id
+        {"HAVING " + " AND ".join(having) if having else ""}
+        ORDER BY started DESC LIMIT 200"""
+    rows = _query(sql, args)
+
+    trs = "".join(
+        f"<tr><td><a href='/admin/session/{e(r['session_id'])}'>{e(r['started'])}</a></td>"
+        f"<td>{e(r['clinic_id'])}</td><td>{e(r['first_msg'])[:90]}</td>"
+        f"<td class='num'>{r['turns']}</td><td class='num'>${r['cost']:.4f}</td>"
+        f"<td class='num {'warn' if r['max_latency'] > SLOW_SEC else ''}'>{r['max_latency']:.1f} s</td>"
+        f"<td class='num'>{r['fallbacks'] or ''}</td>"
+        f"<td class='num bad'>{r['errors'] or ''}</td></tr>"
+        for r in rows)
+    form = (f"<form><input type='date' name='day' value='{e(day)}'>"
+            f"<input name='q' placeholder='search text' value='{e(q)}'>"
+            f"<label><input type='checkbox' name='errors' value='1' {'checked' if errors else ''}> errors</label>"
+            f"<label><input type='checkbox' name='slow' value='1' {'checked' if slow else ''}> slow &gt;{SLOW_SEC}s</label>"
+            f"<button>Filter</button> <a href='/admin'>reset</a></form>")
+    return _page("Conversations", f"<h1>Conversations ({len(rows)})</h1>{form}"
+                 "<table><tr><th>Started</th><th>Clinic</th><th>First message</th><th>Turns</th>"
+                 "<th>Cost</th><th>Slowest turn</th><th>Fallbacks</th><th>Errors</th></tr>"
+                 f"{trs}</table>")
+
+
+def _pretty(value) -> str:
+    return e(json.dumps(value, ensure_ascii=False, indent=2))
+
+
+@router.get("/session/{session_id}", response_class=HTMLResponse)
+def session(session_id: str, _=Depends(_auth)) -> HTMLResponse:
+    rows = _query("SELECT * FROM turns WHERE session_id = ? ORDER BY turn_no, id", (session_id,))
+    if not rows:
+        raise HTTPException(404, "No such conversation")
+
+    turns = []
+    for r in rows:
+        steps = json.loads(r["steps"])
+        tools_html = "".join(
+            f"<details><summary>{e(s['tool'])}"
+            f"{' <span class=bad>error</span>' if isinstance(s['result'], dict) and 'error' in s['result'] else ''}"
+            f"</summary><div class='muted'>args</div><pre>{_pretty(s['args'])}</pre>"
+            f"<div class='muted'>result</div><pre>{_pretty(s['result'])}</pre></details>"
+            for s in steps)
+        meta = (f"{e(r['ts'])} · {r['latency']:.1f} s · {r['llm_calls']} LLM calls · "
+                f"${r['cost']:.5f} · prompt {e(r['prompt_version'])}"
+                + (f" · <span class='warn'>{r['fallbacks']} fallback</span>" if r["fallbacks"] else "")
+                + (f" · <span class='bad'>{e(r['error'])}</span>" if r["error"] else ""))
+        turns.append(
+            f"<div class='turn'><div class='muted'>Turn {r['turn_no']} · {meta}</div>"
+            f"<div class='who'>Patient</div><div class='msg'>{e(r['user_msg'])}</div>"
+            f"{tools_html}"
+            f"<div class='who'>Bot</div><div class='msg'>{e(r['reply'])}</div></div>")
+
+    head = (f"<p><a href='/admin'>&larr; all conversations</a></p>"
+            f"<h1>Conversation {e(session_id[:8])}</h1>"
+            f"<p class='muted'>{e(rows[0]['clinic_id'])} · {len(rows)} turns · "
+            f"${sum(r['cost'] for r in rows):.4f}</p>")
+    return _page(f"Conversation {session_id[:8]}", head + "".join(turns))

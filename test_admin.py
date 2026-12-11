@@ -1,0 +1,68 @@
+"""Админка трейсов: доступ, список, диалог, экранирование. Без модели и сети."""
+import os
+
+os.environ.setdefault("OPENROUTER_API_KEY", "test")
+
+import pytest
+from fastapi.testclient import TestClient
+
+import db
+import server
+import tracing
+from agent import Turn
+from llm import Usage
+
+client = TestClient(server.app)
+AUTH = ("admin", "s3cret")
+
+
+@pytest.fixture(autouse=True)
+def setup(tmp_path, monkeypatch):
+    monkeypatch.setattr(db, "DB_PATH", tmp_path / "test.db")
+    monkeypatch.setattr(tracing, "TRACE_DB", tmp_path / "traces.db")
+    monkeypatch.setenv("ADMIN_PASSWORD", "s3cret")
+    tracing.init()
+
+
+def add(session: str, n: int, msg: str, reply: str = "ok", steps=(), latency=1.0, error=None):
+    turn = Turn(content=reply, steps=list(steps), usage=Usage(cost=0.0002), llm_calls=1)
+    tracing.record(session_id=session, ip="1.2.3.4", user_msg=msg, turn=turn, reply=reply,
+                   turn_no=n, latency=latency, error=error)
+
+
+def test_disabled_without_password(monkeypatch):
+    monkeypatch.delenv("ADMIN_PASSWORD")
+    assert client.get("/admin", auth=AUTH).status_code == 404
+
+
+def test_requires_password():
+    assert client.get("/admin").status_code == 401
+    assert client.get("/admin", auth=("admin", "wrong")).status_code == 401
+
+
+def test_list_and_filters():
+    add("aaa", 1, "Do you take Medicaid?")
+    add("bbb", 1, "Book a cleaning", latency=12.0)
+    add("ccc", 1, "hi", error="TimeoutError")
+    page = client.get("/admin", auth=AUTH).text
+    assert "Conversations (3)" in page and "Do you take Medicaid?" in page
+    assert "Conversations (1)" in client.get("/admin?errors=1", auth=AUTH).text
+    assert "Book a cleaning" in client.get("/admin?slow=1", auth=AUTH).text
+    assert "Conversations (1)" in client.get("/admin?q=Medicaid", auth=AUTH).text
+
+
+def test_session_shows_turns_and_tools():
+    step = ("find_available_slots", '{"service": "cleaning"}', '{"slots": [{"start": "2026-12-15 13:30"}]}')
+    add("aaa", 1, "Any cleaning Tuesday?", reply="1:30 PM with Maria", steps=[step])
+    add("aaa", 2, "yes")
+    page = client.get("/admin/session/aaa", auth=AUTH).text
+    assert "Turn 1" in page and "Turn 2" in page
+    assert "find_available_slots" in page and "2026-12-15 13:30" in page
+    assert client.get("/admin/session/nope", auth=AUTH).status_code == 404
+
+
+def test_patient_text_is_escaped():
+    add("xss", 1, "<script>alert(1)</script>")
+    for url in ("/admin", "/admin/session/xss"):
+        page = client.get(url, auth=AUTH).text
+        assert "<script>alert" not in page and "&lt;script&gt;" in page
