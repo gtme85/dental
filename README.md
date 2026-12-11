@@ -1,4 +1,119 @@
+# Dental — AI front desk
 
+A chat assistant for a dental clinic: answers questions about prices, insurance and hours, finds open
+slots, books, reschedules and cancels appointments, and requests a staff callback for everything else.
+It gives no medical advice and sends emergencies to 911 or the on-call line.
+
+Built from scratch in Python (no agent framework) on OpenRouter, with in-house evals, an LLM judge and
+tracing. Write-up with results and design decisions: **[case_study.md](case_study.md)**.
+
+> Demo only: the clinic, schedule and patients are fictional. Use made-up names and phone numbers.
+
+## How it works
+
+- The **agent** (`agent.py`) runs a tool-calling loop over 7 tools (`tools.py`) backed by SQLite (`db.py`).
+- **Actions with consequences take two steps.** `propose_*` returns a summary; `confirm_action` writes
+  only after an explicit "yes" in a later patient message, re-checks the slot in a transaction, verifies
+  identity and accepts only a phone number the patient typed.
+- **Models:** Qwen4-35B-A3B as primary with a 15 s timeout, falling back to Claude Haiku 5.5 (`llm.py`).
+- **API** (`server.py`): one in-memory session per patient, per-IP rate limits and a daily model budget.
+  It also serves the chat page (`static/index.html`).
+- **Tracing** (`tracing.py`): every turn goes to `traces.db` with phone numbers masked; 30-day retention.
+
+## Run locally
+
+Requires [uv](https://docs.astral.sh/uv/) and an [OpenRouter](https://openrouter.ai) API key.
+
+```bash
+cp .env.example .env            # put your OPENROUTER_API_KEY in it
+uv sync
+uv run uvicorn server:app --port 8000
+```
+
+Open http://localhost:8000 or call the API:
+
+```bash
+curl -s localhost:8000/v1/chat -H 'Content-Type: application/json' \
+  -d '{"message": "Any cleaning openings next Tuesday afternoon?"}'
+# send the returned session_id with the next message to continue the conversation
+```
+
+The schedule database (`clinic.db`) is created with demo appointments on first start.
+`uv run python main.py` runs the same agent in the terminal.
+
+## Configuration
+
+| Variable | Default | Purpose |
+|---|---|---|
+| `OPENROUTER_API_KEY` | — | required |
+| `MODEL` / `REASONING` | `qwen/qwen4-35b-a3b` / `low` | primary model |
+| `FALLBACK_MODEL` / `FALLBACK_REASONING` | `anthropic/claude-haiku-5.5` / `off` | used when the primary times out or fails |
+| `PRIMARY_TIMEOUT` | `15` | seconds before switching to the fallback |
+| `RATE_PER_MINUTE` / `RATE_PER_DAY` | `10` / `200` | messages per IP |
+| `MAX_SESSIONS_PER_IP` | `5` | open chats per IP |
+| `DAILY_BUDGET_USD` | `5` | model spend cap for the whole server per day |
+| `CLINIC_ID` | `maple-grove` | written to every trace |
+| `TRACE_RETENTION_DAYS` | `30` | traces older than this are deleted |
+| `DB_PATH` / `TRACE_DB` | next to the code | database files (in Docker: `/app/data/`) |
+
+## Tests and evals
+
+```bash
+uv run pytest -q                                          # unit tests, no model calls; also run in CI
+uv run python run_evals.py --models qwen-low --reps 3     # 28 scenarios with the real model (~$0.03)
+uv run python run_evals.py --models qwen-low --tag medical
+uv run python validate_judge.py                           # checks the LLM judge against labeled examples
+uv run python bench.py --reps 3                           # latency benchmark
+```
+
+- **Scenarios** live in `scenarios.py`; the checks in `checks.py`; the medical-advice judge in `judge.py`.
+- **Results** are written to `eval_results/` as JSONL, one line per run, with the full trace.
+- **When to run what:** unit tests on every change; full evals before deploying a change to the prompt,
+  tools or model.
+
+## Deploy
+
+Runs as one container behind Caddy on a shared Docker network named `proxy`.
+
+```bash
+docker compose up -d --build
+```
+
+- The image uses the clinic's time zone (`America/Chicago`) and runs as a non-root user.
+- Both databases live on the `dental-data` volume.
+- Caddy needs one block: `dental.example.com { reverse_proxy dental:8000 }`.
+- Uvicorn runs with a single worker, because sessions are kept in memory.
+
+## Project layout
+
+```
+agent.py        agent loop and system prompt
+tools.py        tools, confirmation barriers, identity lockout
+db.py           schedule database and demo data
+llm.py          OpenRouter client and fallback
+server.py       FastAPI app, sessions, rate limits, budget
+tracing.py      per-turn traces with masking and retention
+static/         chat page
+clinic_info.md  clinic profile the bot answers from
+scenarios.py, checks.py, run_evals.py, judge.py, validate_judge.py, bench.py   evals and benchmark
+test_*.py       unit tests
+```
+
+## Not production-ready for a real clinic
+
+A US clinic needs HIPAA compliance, an LLM provider that signs a BAA, and integration with its
+practice-management system instead of the demo SQLite schedule.
+
+
+
+
+
+
+
+
+
+
+---------------------------------------------------------------------------------------
 ## Структура
 Зачем такое разделение: 
     llm.py разговаривает с API, 
