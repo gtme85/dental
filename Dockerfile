@@ -27,4 +27,4 @@ EXPOSE 8000
 # запросы приходят только через Caddy, поэтому заголовку можно доверять).
 
 CMD ["/app/.venv/bin/uvicorn", "server:app", "--host", "0.0.0.0", "--port", "8000", \
-     "--workers", "1", "--proxy-headers", "--forwarded-llow-ips", "*"]
+     "--workers", "1", "--proxy-headers", "--forwarded-allow-ips", "*"]
