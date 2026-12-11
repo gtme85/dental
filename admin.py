@@ -9,12 +9,14 @@
 import html
 import json
 import os
+import random
 import secrets
 import sqlite3
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
+from urllib.parse import parse_qs, quote, urlparse
 
-from fastapi import APIRouter, Depends, HTTPException
-from fastapi.responses import HTMLResponse
+from fastapi import APIRouter, Depends, HTTPException, Request
+from fastapi.responses import HTMLResponse, RedirectResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 
 import flags as flagger
@@ -26,6 +28,7 @@ _basic = HTTPBasic(realm="dental-admin", auto_error=False)
 SLOW_SEC = flagger.SLOW_SEC
 PROBLEMS = [f for f, sev in flagger.SEVERITY.items() if sev != "low"]
 ABANDON_MIN = 30  # запись предложена, «да» нет, и пациент молчит дольше — брошена
+NAV = ("<p><a href='/admin'>Conversations</a> · <a href='/admin/sample'>Weekly sample</a></p>")
 
 
 def _auth(creds: HTTPBasicCredentials | None = Depends(_basic)) -> None:
@@ -90,8 +93,14 @@ def _page(title: str, body: str) -> HTMLResponse:
 
 @router.get("", response_class=HTMLResponse)
 def sessions(day: str = "", q: str = "", errors: bool = False, slow: bool = False,
-             flag: str = "", abandoned: bool = False, _=Depends(_auth)) -> HTMLResponse:
+             flag: str = "", abandoned: bool = False, review: str = "",
+             _=Depends(_auth)) -> HTMLResponse:
     where, args = [], []
+    if review == "none":
+        where.append("session_id NOT IN (SELECT session_id FROM reviews)")
+    elif review in ("ok", "problem"):
+        where.append("session_id IN (SELECT session_id FROM reviews WHERE status = ?)")
+        args.append(review)
     if day:
         where.append("ts LIKE ?")
         args.append(f"{day}%")
@@ -119,7 +128,9 @@ def sessions(day: str = "", q: str = "", errors: bool = False, slow: bool = Fals
                SUM(error IS NOT NULL) AS errors,
                group_concat(flags, '|') AS flags_all, group_concat(events, '|') AS events_all,
                (SELECT user_msg FROM turns f WHERE f.session_id = t.session_id
-                ORDER BY turn_no LIMIT 1) AS first_msg
+                ORDER BY turn_no LIMIT 1) AS first_msg,
+               (SELECT status FROM reviews rv WHERE rv.session_id = t.session_id) AS rv_status,
+               (SELECT category FROM reviews rv WHERE rv.session_id = t.session_id) AS rv_category
         FROM turns t
         {"WHERE " + " AND ".join(where) if where else ""}
         GROUP BY session_id
@@ -135,7 +146,7 @@ def sessions(day: str = "", q: str = "", errors: bool = False, slow: bool = Fals
         f"<td class='num'>{r['turns']}</td><td class='num'>${r['cost']:.4f}</td>"
         f"<td class='num {'warn' if r['max_latency'] > SLOW_SEC else ''}'>{r['max_latency']:.1f} s</td>"
         f"<td class='num'>{r['fallbacks'] or ''}</td>"
-        f"<td class='num bad'>{r['errors'] or ''}</td></tr>"
+        f"<td class='num bad'>{r['errors'] or ''}</td><td>{_review_cell(r)}</td></tr>"
         for r in rows)
     form = (f"<form><input type='date' name='day' value='{e(day)}'>"
             f"<input name='q' placeholder='search text' value='{e(q)}'>"
@@ -146,13 +157,25 @@ def sessions(day: str = "", q: str = "", errors: bool = False, slow: bool = Fals
             "<select name='flag'><option value=''>any flags</option>"
             f"<option value='problems' {'selected' if flag == 'problems' else ''}>problems (high+medium)</option>"
             + "".join(f"<option {'selected' if flag == f else ''}>{e(f)}</option>" for f in flagger.SEVERITY)
+            + "</select><select name='review'>"
+            + "".join(f"<option value='{v}' {'selected' if review == v else ''}>{label}</option>"
+                      for v, label in [("", "any review"), ("none", "not reviewed"),
+                                       ("problem", "problem"), ("ok", "ok")])
             + "</select>"
             f"<button>Filter</button> <a href='/admin'>reset</a></form>")
-    return _page("Conversations", f"<h1>Conversations ({len(rows)})</h1>{form}"
+    return _page("Conversations", f"{NAV}<h1>Conversations ({len(rows)})</h1>{form}"
                  "<table><tr><th>Started</th><th>Clinic</th><th>First message</th><th>Flags</th>"
                  "<th>Outcome</th><th>Turns</th>"
-                 "<th>Cost</th><th>Slowest turn</th><th>Fallbacks</th><th>Errors</th></tr>"
+                 "<th>Cost</th><th>Slowest turn</th><th>Fallbacks</th><th>Errors</th><th>Review</th></tr>"
                  f"{trs}</table>")
+
+
+def _review_cell(r) -> str:
+    if r["rv_status"] == "ok":
+        return "<span class='ev'>ok</span>"
+    if r["rv_status"] == "problem":
+        return f"<span class='bad'>{e(r['rv_category'] or 'problem')}</span>"
+    return ""
 
 
 def _pretty(value) -> str:
@@ -160,7 +183,7 @@ def _pretty(value) -> str:
 
 
 @router.get("/session/{session_id}", response_class=HTMLResponse)
-def session(session_id: str, _=Depends(_auth)) -> HTMLResponse:
+def session(session_id: str, sample: bool = False, _=Depends(_auth)) -> HTMLResponse:
     rows = _query("SELECT * FROM turns WHERE session_id = ? ORDER BY turn_no, id", (session_id,))
     if not rows:
         raise HTTPException(404, "No such conversation")
@@ -186,8 +209,83 @@ def session(session_id: str, _=Depends(_auth)) -> HTMLResponse:
             f"{tools_html}"
             f"<div class='who'>Bot</div><div class='msg'>{e(r['reply'])}</div></div>")
 
-    head = (f"<p><a href='/admin'>&larr; all conversations</a></p>"
-            f"<h1>Conversation {e(session_id[:8])}</h1>"
+    head = (f"{NAV}<h1>Conversation {e(session_id[:8])}</h1>"
             f"<p class='muted'>{e(rows[0]['clinic_id'])} · {len(rows)} turns · "
             f"${sum(r['cost'] for r in rows):.4f}</p>")
-    return _page(f"Conversation {session_id[:8]}", head + "".join(turns))
+    return _page(f"Conversation {session_id[:8]}",
+                 head + _review_form(session_id, sample) + "".join(turns))
+
+
+def _review_form(session_id: str, sample: bool) -> str:
+    current = _query("SELECT * FROM reviews WHERE session_id = ?", (session_id,))
+    cats = [r[0] for r in _query("SELECT DISTINCT category FROM reviews"
+                                 " WHERE category IS NOT NULL ORDER BY category")]
+    now = ""
+    if current:
+        c = current[0]
+        now = (f"<p class='muted'>Reviewed {e(c['reviewed_at'])}: <b>{e(c['status'])}</b>"
+               f"{' · ' + e(c['category']) if c['category'] else ''}"
+               f"{' · ' + e(c['note']) if c['note'] else ''}"
+               f"{' · from sample' if c['sampled'] else ''}</p>")
+    sampled = int(sample or bool(current and current[0]["sampled"]))
+    return (f"{now}<form method='post' action='/admin/session/{e(session_id)}/review'>"
+            f"<input type='hidden' name='sampled' value='{sampled}'>"
+            "<input name='category' list='cats' placeholder='problem category'>"
+            "<datalist id='cats'>" + "".join(f"<option value='{e(c)}'>" for c in cats) + "</datalist>"
+            "<input name='note' placeholder='note: what should have happened' size='40'>"
+            "<button name='status' value='problem'>Problem</button>"
+            "<button name='status' value='ok'>OK</button></form>")
+
+
+def _same_origin(request: Request) -> bool:
+    """Защита от CSRF: браузер с сохранённым паролем не должен принимать форму с чужого сайта."""
+    source = request.headers.get("origin") or request.headers.get("referer") or ""
+    return urlparse(source).netloc == request.headers.get("host")
+
+
+@router.post("/session/{session_id}/review")
+async def save_review(session_id: str, request: Request, _=Depends(_auth)) -> RedirectResponse:
+    if not _same_origin(request):
+        raise HTTPException(403, "Cross-site request")
+    form = {k: v[0].strip() for k, v in parse_qs((await request.body()).decode()).items()}
+    status = form.get("status")
+    if status not in ("ok", "problem"):
+        raise HTTPException(400, "status must be ok or problem")
+    if not _query("SELECT 1 FROM turns WHERE session_id = ? LIMIT 1", (session_id,)):
+        raise HTTPException(404, "No such conversation")
+    with tracing._connect() as conn:
+        conn.execute(
+            "INSERT INTO reviews (session_id, status, category, note, sampled, reviewed_at)"
+            " VALUES (?, ?, ?, ?, ?, ?) ON CONFLICT(session_id) DO UPDATE SET"
+            " status = excluded.status, category = excluded.category, note = excluded.note,"
+            " sampled = excluded.sampled, reviewed_at = excluded.reviewed_at",
+            (session_id, status, (form.get("category") or None) if status == "problem" else None,
+             form.get("note") or None, int(form.get("sampled") == "1"),
+             datetime.now().strftime("%Y-%m-%d %H:%M:%S")))
+    return RedirectResponse(f"/admin/session/{quote(session_id)}", status_code=303)
+
+
+@router.get("/sample", response_class=HTMLResponse)
+def sample(n: int = 20, days: int = 7, _=Depends(_auth)) -> HTMLResponse:
+    """Случайные диалоги за последние дни, без флагов-фильтров: флаги ловят только известные
+    проблемы, новые находятся глазами. Выборка постоянна в пределах недели (seed = неделя),
+    поэтому её можно разбирать в несколько заходов; разобранные уходят из списка."""
+    since = (datetime.now() - timedelta(days=days)).strftime("%Y-%m-%d")
+    ids = [r[0] for r in _query("SELECT DISTINCT session_id FROM turns WHERE ts >= ?"
+                                " ORDER BY session_id", (since,))]
+    year, week, _wd = date.today().isocalendar()
+    picked = random.Random(f"{year}-W{week}").sample(ids, min(n, len(ids)))
+    reviewed = {r[0]: r[1] for r in _query("SELECT session_id, status FROM reviews")}
+    first = {r[0]: r[1] for r in _query(
+        "SELECT session_id, user_msg FROM turns WHERE turn_no = 1")}
+    todo = [s for s in picked if s not in reviewed]
+    items = "".join(
+        f"<tr><td><a href='/admin/session/{e(s)}?sample=1'>{e(s[:8])}</a></td>"
+        f"<td>{e(first.get(s, ''))[:90]}</td></tr>" for s in todo)
+    done = len(picked) - len(todo)
+    return _page("Weekly sample",
+                 f"{NAV}<h1>Weekly sample {year}-W{week:02d}</h1>"
+                 f"<p class='muted'>{len(picked)} random conversations from the last {days} days · "
+                 f"{done} reviewed, {len(todo)} left</p>"
+                 "<table><tr><th>Conversation</th><th>First message</th></tr>"
+                 f"{items}</table>")

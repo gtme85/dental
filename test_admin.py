@@ -87,3 +87,44 @@ def test_abandoned_booking_filter():
     add("fresh", 1, "Book Wednesday", steps=[proposed])  # только что — ещё может ответить
     page = client.get("/admin?abandoned=1", auth=AUTH).text
     assert "Conversations (1)" in page and "Book Tuesday" in page
+
+
+SAME = {"Origin": "http://testserver"}  # TestClient ходит на host testserver
+
+
+def review(session, data, headers=SAME):
+    return client.post(f"/admin/session/{session}/review", data=data, auth=AUTH,
+                       headers=headers, follow_redirects=False)
+
+
+def test_review_saved_and_filtered():
+    add("aaa", 1, "Move my appointment", reply="Done")
+    add("bbb", 1, "Do you take Medicaid?")
+    r = review("aaa", {"status": "problem", "category": "wrong date", "note": "moved to Wed, asked Thu"})
+    assert r.status_code == 303
+    assert "wrong date" in client.get("/admin/session/aaa", auth=AUTH).text
+    assert "Conversations (1)" in client.get("/admin?review=problem", auth=AUTH).text
+    page = client.get("/admin?review=none", auth=AUTH).text
+    assert "Conversations (1)" in page and "Medicaid" in page
+    review("aaa", {"status": "ok"})  # последняя пометка побеждает
+    assert "Conversations (0)" in client.get("/admin?review=problem", auth=AUTH).text
+
+
+def test_review_rejects_cross_site_and_bad_input():
+    add("aaa", 1, "hi")
+    assert review("aaa", {"status": "ok"}, headers={"Origin": "https://evil.example"}).status_code == 403
+    assert review("aaa", {"status": "maybe"}).status_code == 400
+    assert review("nope", {"status": "ok"}).status_code == 404
+
+
+def test_weekly_sample_skips_reviewed():
+    for i in range(5):
+        add(f"s{i}", 1, f"question {i}")
+    page = client.get("/admin/sample?n=3", auth=AUTH).text
+    assert "3 random conversations" in page and "0 reviewed, 3 left" in page
+    first = page.split("/admin/session/")[1].split("?")[0]
+    review(first, {"status": "ok", "sampled": "1"})
+    assert "1 reviewed, 2 left" in client.get("/admin/sample?n=3", auth=AUTH).text  # та же выборка
+    row = sqlite3.connect(tracing.TRACE_DB).execute(
+        "SELECT sampled FROM reviews WHERE session_id = ?", (first,)).fetchone()
+    assert row == (1,)

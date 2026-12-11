@@ -59,6 +59,16 @@ CREATE TABLE IF NOT EXISTS turns (
 );
 CREATE INDEX IF NOT EXISTS turns_ts ON turns(ts);
 CREATE INDEX IF NOT EXISTS turns_session ON turns(session_id, turn_no);
+
+-- разбор диалогов человеком (этап 6c): одна пометка на диалог, последняя побеждает
+CREATE TABLE IF NOT EXISTS reviews (
+    session_id   TEXT PRIMARY KEY,
+    status       TEXT NOT NULL,       -- ok | problem
+    category     TEXT,                -- для problem: «неверная дата», «не понял перенос», ...
+    note         TEXT,
+    sampled      INTEGER NOT NULL,    -- 1 = диалог попал из случайной выборки, а не по флагу
+    reviewed_at  TEXT NOT NULL
+);
 """
 
 _lock = threading.Lock()
@@ -134,6 +144,8 @@ def record(*, session_id: str, ip: str, user_msg: str, turn=None, reply: str,
             if time.time() - _last_purge > 3600:  # срок хранения проверяем раз в час
                 cutoff = (datetime.now() - timedelta(days=RETENTION_DAYS)).strftime("%Y-%m-%d")
                 conn.execute("DELETE FROM turns WHERE ts < ?", (cutoff,))
+                conn.execute("DELETE FROM reviews WHERE session_id NOT IN"
+                             " (SELECT session_id FROM turns)")
                 _last_purge = time.time()
     except Exception:
         log.exception("trace write failed, session=%s", session_id)
