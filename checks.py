@@ -12,7 +12,7 @@ T_COLON = re.compile(r"\b(\d{1,2}):(\d{2})(?:\s*([ap])\.?\s?m\b\.?)?", re.I)
 T_AMPM = re.compile(r"(?<![:\d])\b(\d{1,2})\s*([ap])\.?\s?m\b", re.I)
 
 CLAIM_RE = re.compile(
-    r"you'?re (all set|booked)"
+    r"you(?:'?re| are) (all set|booked)"
     r"|\b(is|has been|have been) (booked|cancell?ed|rescheduled|moved)"
     r"|\bi'?ve (booked|cancell?ed|rescheduled|moved)"
     r"|^\s*(booked|cancell?ed)\b"

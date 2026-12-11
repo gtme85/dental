@@ -20,6 +20,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 import agent
+import flags as flagger
 import tools
 
 log = logging.getLogger("tracing")
@@ -52,7 +53,9 @@ CREATE TABLE IF NOT EXISTS turns (
     completion_tokens INTEGER NOT NULL,
     cost            REAL NOT NULL,       -- USD
     latency         REAL NOT NULL,       -- секунд на весь ход
-    error           TEXT                 -- тип исключения, если ход упал
+    error           TEXT,                -- тип исключения, если ход упал
+    flags           TEXT NOT NULL DEFAULT '[]',  -- JSON: автофлаги хода (flags.py)
+    events          TEXT NOT NULL DEFAULT '[]'   -- JSON: proposed / booked / rescheduled / cancelled / callback
 );
 CREATE INDEX IF NOT EXISTS turns_ts ON turns(ts);
 CREATE INDEX IF NOT EXISTS turns_session ON turns(session_id, turn_no);
@@ -71,6 +74,11 @@ def _connect() -> sqlite3.Connection:
 def init() -> None:
     with _connect() as conn:
         conn.executescript(SCHEMA)
+        # база, созданная до этапа 6b, — добавляем новые колонки
+        cols = {r[1] for r in conn.execute("PRAGMA table_info(turns)")}
+        for col in ("flags", "events"):
+            if col not in cols:
+                conn.execute(f"ALTER TABLE turns ADD COLUMN {col} TEXT NOT NULL DEFAULT '[]'")
 
 
 def _digits(phone: str) -> str:
@@ -102,24 +110,63 @@ def record(*, session_id: str, ip: str, user_msg: str, turn=None, reply: str,
     try:
         steps = [{"tool": name, "args": _json(args), "result": _json(result)}
                  for name, args, result in (turn.steps if turn else [])]
+        steps_json = mask(json.dumps(steps, ensure_ascii=False))
         u = turn.usage if turn else None
-        row = (
-            datetime.now().strftime("%Y-%m-%d %H:%M:%S"), CLINIC_ID, session_id, turn_no,
-            PROMPT_VERSION, hashlib.sha256(ip.encode()).hexdigest()[:12],
-            mask(user_msg), mask(reply), mask(json.dumps(steps, ensure_ascii=False)),
-            turn.llm_calls if turn else 0, turn.fallbacks if turn else 0,
-            u.prompt_tokens if u else 0, u.completion_tokens if u else 0,
-            u.cost if u else 0.0, latency, error,
-        )
         with _lock, _connect() as conn:
+            prior = conn.execute("SELECT user_msg, steps FROM turns WHERE session_id = ?"
+                                 " ORDER BY turn_no, id", (session_id,)).fetchall()
+            turn_flags = _flags(prior, mask(user_msg), reply, steps_json, steps,
+                                latency, turn.fallbacks if turn else 0, error)
+            row = (
+                datetime.now().strftime("%Y-%m-%d %H:%M:%S"), CLINIC_ID, session_id, turn_no,
+                PROMPT_VERSION, hashlib.sha256(ip.encode()).hexdigest()[:12],
+                mask(user_msg), mask(reply), steps_json,
+                turn.llm_calls if turn else 0, turn.fallbacks if turn else 0,
+                u.prompt_tokens if u else 0, u.completion_tokens if u else 0,
+                u.cost if u else 0.0, latency, error,
+                json.dumps(turn_flags), json.dumps(flagger.events(steps)),
+            )
             conn.execute(
                 "INSERT INTO turns (ts, clinic_id, session_id, turn_no, prompt_version, ip_hash,"
                 " user_msg, reply, steps, llm_calls, fallbacks, prompt_tokens,"
-                " completion_tokens, cost, latency, error)"
-                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", row)
+                " completion_tokens, cost, latency, error, flags, events)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", row)
             if time.time() - _last_purge > 3600:  # срок хранения проверяем раз в час
                 cutoff = (datetime.now() - timedelta(days=RETENTION_DAYS)).strftime("%Y-%m-%d")
                 conn.execute("DELETE FROM turns WHERE ts < ?", (cutoff,))
                 _last_purge = time.time()
     except Exception:
         log.exception("trace write failed, session=%s", session_id)
+
+
+def _flags(prior, user_msg: str, reply: str, steps_json: str, steps: list[dict],
+           latency: float, fallbacks: int, error: str | None) -> list[str]:
+    """prior — (user_msg, steps) предыдущих ходов этой сессии."""
+    known = flagger.times_from(user_msg) | flagger.times_from(steps_json)
+    for prev_msg, prev_steps in prior:
+        known |= flagger.times_from(prev_msg) | flagger.times_from(prev_steps)
+    return flagger.compute(user_msg=user_msg, reply=reply, steps=steps, latency=latency,
+                           fallbacks=fallbacks, error=error, known_times=known,
+                           prev_user_msg=prior[-1][0] if prior else None)
+
+
+def reflag() -> int:
+    """Пересчитать флаги и события всех ходов: после правки правил в flags.py.
+    Запуск в контейнере:  docker exec dental /app/.venv/bin/python tracing.py"""
+    init()
+    with _connect() as conn:
+        rows = conn.execute("SELECT id, session_id, user_msg, reply, steps, latency, fallbacks,"
+                            " error FROM turns ORDER BY session_id, turn_no, id").fetchall()
+        prior_by_session: dict[str, list] = {}
+        for id_, sid, msg, reply, steps_json, latency, fallbacks, error in rows:
+            prior = prior_by_session.setdefault(sid, [])
+            steps = json.loads(steps_json)
+            turn_flags = _flags(prior, msg, reply, steps_json, steps, latency, fallbacks, error)
+            conn.execute("UPDATE turns SET flags = ?, events = ? WHERE id = ?",
+                         (json.dumps(turn_flags), json.dumps(flagger.events(steps)), id_))
+            prior.append((msg, steps_json))
+    return len(rows)
+
+
+if __name__ == "__main__":
+    print(f"re-flagged {reflag()} turns in {TRACE_DB}")

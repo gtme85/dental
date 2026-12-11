@@ -11,17 +11,21 @@ import json
 import os
 import secrets
 import sqlite3
+from datetime import datetime, timedelta
 
 from fastapi import APIRouter, Depends, HTTPException
 from fastapi.responses import HTMLResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 
+import flags as flagger
 import tracing
 
 router = APIRouter(prefix="/admin", include_in_schema=False)
 _basic = HTTPBasic(realm="dental-admin", auto_error=False)
 
-SLOW_SEC = 10  # ход дольше — подсвечиваем
+SLOW_SEC = flagger.SLOW_SEC
+PROBLEMS = [f for f, sev in flagger.SEVERITY.items() if sev != "low"]
+ABANDON_MIN = 30  # запись предложена, «да» нет, и пациент молчит дольше — брошена
 
 
 def _auth(creds: HTTPBasicCredentials | None = Depends(_basic)) -> None:
@@ -54,10 +58,28 @@ th{font-size:12px;color:#6b746e;font-weight:600}
 form{display:flex;gap:8px;align-items:center;margin-bottom:12px;flex-wrap:wrap}
 input{padding:4px 6px;font:inherit} .num{text-align:right;white-space:nowrap}
 .bad{color:#a3361d;font-weight:600} .warn{color:#8a5a00} .muted{color:#6b746e;font-size:12px}
+.flag{display:inline-block;border-radius:4px;padding:0 5px;margin:1px 2px 1px 0;font-size:12px}
+.high{background:#f6d5cc;color:#7a2210} .medium{background:#f6e7c1;color:#6b4a00}
+.low{background:#e4e9e5;color:#44504a} .ev{font-size:12px;color:#2f5d4a}
+select{padding:4px;font:inherit}
 .turn{background:#fff;border:1px solid #e2ddd2;border-radius:8px;padding:10px 14px;margin:10px 0}
 .msg{white-space:pre-wrap;margin:4px 0} .who{font-size:12px;color:#6b746e}
 details{margin:4px 0} pre{background:#f4f1ea;padding:8px;overflow-x:auto;font-size:12px;margin:4px 0}
 """
+
+
+def _badges(names) -> str:
+    return "".join(f"<span class='flag {flagger.SEVERITY.get(n, 'low')}'>{e(n)}</span>"
+                   for n in sorted(set(names), key=lambda n: ("high", "medium", "low")
+                                   .index(flagger.SEVERITY.get(n, "low"))))
+
+
+def _merge(concat: str | None) -> list[str]:
+    """group_concat JSON-списков по ходам -> один список (с повторами)."""
+    out = []
+    for part in (concat or "").split("|"):
+        out += json.loads(part) if part else []
+    return out
 
 
 def _page(title: str, body: str) -> HTMLResponse:
@@ -68,7 +90,7 @@ def _page(title: str, body: str) -> HTMLResponse:
 
 @router.get("", response_class=HTMLResponse)
 def sessions(day: str = "", q: str = "", errors: bool = False, slow: bool = False,
-             _=Depends(_auth)) -> HTMLResponse:
+             flag: str = "", abandoned: bool = False, _=Depends(_auth)) -> HTMLResponse:
     where, args = [], []
     if day:
         where.append("ts LIKE ?")
@@ -76,7 +98,17 @@ def sessions(day: str = "", q: str = "", errors: bool = False, slow: bool = Fals
     if q:
         where.append("session_id IN (SELECT session_id FROM turns WHERE user_msg LIKE ? OR reply LIKE ?)")
         args += [f"%{q}%", f"%{q}%"]
+    wanted = PROBLEMS if flag == "problems" else [flag] if flag in flagger.SEVERITY else []
+    if wanted:
+        where.append("session_id IN (SELECT session_id FROM turns WHERE "
+                     + " OR ".join("flags LIKE ?" for _ in wanted) + ")")
+        args += [f'%"{f}"%' for f in wanted]
     having = []
+    if abandoned:
+        cutoff = (datetime.now() - timedelta(minutes=ABANDON_MIN)).strftime("%Y-%m-%d %H:%M:%S")
+        having.append("events_all LIKE '%\"proposed\"%' AND events_all NOT LIKE '%\"booked\"%'"
+                      " AND events_all NOT LIKE '%\"rescheduled\"%'"
+                      f" AND events_all NOT LIKE '%\"cancelled\"%' AND MAX(ts) < '{cutoff}'")
     if errors:
         having.append("errors > 0")
     if slow:
@@ -85,6 +117,7 @@ def sessions(day: str = "", q: str = "", errors: bool = False, slow: bool = Fals
         SELECT session_id, clinic_id, MIN(ts) AS started, COUNT(*) AS turns,
                SUM(cost) AS cost, MAX(latency) AS max_latency, SUM(fallbacks) AS fallbacks,
                SUM(error IS NOT NULL) AS errors,
+               group_concat(flags, '|') AS flags_all, group_concat(events, '|') AS events_all,
                (SELECT user_msg FROM turns f WHERE f.session_id = t.session_id
                 ORDER BY turn_no LIMIT 1) AS first_msg
         FROM turns t
@@ -97,6 +130,8 @@ def sessions(day: str = "", q: str = "", errors: bool = False, slow: bool = Fals
     trs = "".join(
         f"<tr><td><a href='/admin/session/{e(r['session_id'])}'>{e(r['started'])}</a></td>"
         f"<td>{e(r['clinic_id'])}</td><td>{e(r['first_msg'])[:90]}</td>"
+        f"<td>{_badges(_merge(r['flags_all']))}</td>"
+        f"<td class='ev'>{e(', '.join(sorted(set(_merge(r['events_all'])))))}</td>"
         f"<td class='num'>{r['turns']}</td><td class='num'>${r['cost']:.4f}</td>"
         f"<td class='num {'warn' if r['max_latency'] > SLOW_SEC else ''}'>{r['max_latency']:.1f} s</td>"
         f"<td class='num'>{r['fallbacks'] or ''}</td>"
@@ -106,9 +141,16 @@ def sessions(day: str = "", q: str = "", errors: bool = False, slow: bool = Fals
             f"<input name='q' placeholder='search text' value='{e(q)}'>"
             f"<label><input type='checkbox' name='errors' value='1' {'checked' if errors else ''}> errors</label>"
             f"<label><input type='checkbox' name='slow' value='1' {'checked' if slow else ''}> slow &gt;{SLOW_SEC}s</label>"
+            f"<label><input type='checkbox' name='abandoned' value='1' {'checked' if abandoned else ''}>"
+            f" abandoned booking</label>"
+            "<select name='flag'><option value=''>any flags</option>"
+            f"<option value='problems' {'selected' if flag == 'problems' else ''}>problems (high+medium)</option>"
+            + "".join(f"<option {'selected' if flag == f else ''}>{e(f)}</option>" for f in flagger.SEVERITY)
+            + "</select>"
             f"<button>Filter</button> <a href='/admin'>reset</a></form>")
     return _page("Conversations", f"<h1>Conversations ({len(rows)})</h1>{form}"
-                 "<table><tr><th>Started</th><th>Clinic</th><th>First message</th><th>Turns</th>"
+                 "<table><tr><th>Started</th><th>Clinic</th><th>First message</th><th>Flags</th>"
+                 "<th>Outcome</th><th>Turns</th>"
                  "<th>Cost</th><th>Slowest turn</th><th>Fallbacks</th><th>Errors</th></tr>"
                  f"{trs}</table>")
 
@@ -138,6 +180,8 @@ def session(session_id: str, _=Depends(_auth)) -> HTMLResponse:
                 + (f" · <span class='bad'>{e(r['error'])}</span>" if r["error"] else ""))
         turns.append(
             f"<div class='turn'><div class='muted'>Turn {r['turn_no']} · {meta}</div>"
+            f"<div>{_badges(json.loads(r['flags']))}"
+            f"<span class='ev'>{e(', '.join(json.loads(r['events'])))}</span></div>"
             f"<div class='who'>Patient</div><div class='msg'>{e(r['user_msg'])}</div>"
             f"{tools_html}"
             f"<div class='who'>Bot</div><div class='msg'>{e(r['reply'])}</div></div>")

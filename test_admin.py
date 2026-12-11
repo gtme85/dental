@@ -1,5 +1,6 @@
 """Админка трейсов: доступ, список, диалог, экранирование. Без модели и сети."""
 import os
+import sqlite3
 
 os.environ.setdefault("OPENROUTER_API_KEY", "test")
 
@@ -66,3 +67,23 @@ def test_patient_text_is_escaped():
     for url in ("/admin", "/admin/session/xss"):
         page = client.get(url, auth=AUTH).text
         assert "<script>alert" not in page and "&lt;script&gt;" in page
+
+
+def test_flags_shown_and_filtered():
+    add("good", 1, "Do you take Medicaid?", reply="No, we don't accept Medicaid.")
+    add("bad", 1, "Book me", reply="You're booked for 9:45 AM!")  # без confirm_action и без 9:45 в расписании
+    page = client.get("/admin", auth=AUTH).text
+    assert "false_claim" in page and "invented_time" in page
+    filtered = client.get("/admin?flag=problems", auth=AUTH).text
+    assert "Conversations (1)" in filtered and "Book me" in filtered
+    assert "false_claim" in client.get("/admin/session/bad", auth=AUTH).text
+
+
+def test_abandoned_booking_filter():
+    proposed = ("propose_booking", "{}", '{"status": "awaiting_patient_confirmation"}')
+    add("left", 1, "Book Tuesday", steps=[proposed])
+    with sqlite3.connect(tracing.TRACE_DB) as conn:  # пациент ушёл час назад
+        conn.execute("UPDATE turns SET ts = '2026-01-01 10:00:00' WHERE session_id = 'left'")
+    add("fresh", 1, "Book Wednesday", steps=[proposed])  # только что — ещё может ответить
+    page = client.get("/admin?abandoned=1", auth=AUTH).text
+    assert "Conversations (1)" in page and "Book Tuesday" in page

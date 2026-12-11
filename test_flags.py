@@ -1,0 +1,79 @@
+"""Автофлаги и события (этап 6b). Без модели и сети."""
+import json
+import sqlite3
+
+import flags
+import tracing
+
+SLOTS = {"tool": "find_available_slots", "args": {},
+         "result": {"slots": [{"start": "2026-12-15 13:30"}]}}
+BOOKED = {"tool": "confirm_action", "args": {}, "result": {"status": "confirmed"}}
+
+
+def run(reply, user="Any cleaning next Tuesday?", steps=(), known=frozenset(), prev=None, **kw):
+    params = dict(latency=1.0, fallbacks=0, error=None) | kw
+    known = set(known) | flags.times_from(json.dumps(list(steps))) | flags.times_from(user)
+    return flags.compute(user_msg=user, reply=reply, steps=list(steps), known_times=known,
+                         prev_user_msg=prev, **params)
+
+
+def test_clean_turn_has_no_flags():
+    assert run("Tuesday at 1:30 PM with Maria Lopez. Want it?", steps=[SLOTS]) == []
+
+
+def test_invented_time():
+    assert "invented_time" in run("I have 3:15 PM on Tuesday.", steps=[SLOTS])
+
+
+def test_time_said_by_patient_is_not_invented():
+    assert run("Sorry, 3 PM isn't open.", user="Can I come at 3pm?") == []
+
+
+def test_false_claim_vs_real_booking():
+    assert "false_claim" in run("You're booked for Tuesday.")
+    assert "false_claim" not in run("You're booked for Tuesday.", user="yes", steps=[BOOKED])
+
+
+def test_patient_signals():
+    assert "frustration" in run("…", user="That's not what I asked, I want a real person")
+    assert "repeated_message" in run("…", user="Yes!", prev="yes")
+
+
+def test_language_only_for_meaningful_messages():
+    assert "wrong_language" not in run("Да, записываю.", user="ok")
+    assert "wrong_language" in run("Sure, here are the slots.", user="Есть ли свободное время во вторник?")
+
+
+def test_technical_flags():
+    assert set(run("Sorry...", error="TimeoutError", fallbacks=1, latency=12)) == {"error", "fallback", "slow"}
+
+
+def test_events():
+    steps = [{"tool": "propose_booking", "args": {}, "result": {"status": "awaiting_patient_confirmation"}},
+             BOOKED,
+             {"tool": "request_callback", "args": {}, "result": {"status": "callback_requested"}}]
+    assert flags.events(steps) == ["proposed", "booked", "callback"]
+
+
+OLD_SCHEMA = """CREATE TABLE turns (
+    id INTEGER PRIMARY KEY, ts TEXT NOT NULL, clinic_id TEXT NOT NULL, session_id TEXT NOT NULL,
+    turn_no INTEGER NOT NULL, prompt_version TEXT NOT NULL, ip_hash TEXT, user_msg TEXT NOT NULL,
+    reply TEXT NOT NULL, steps TEXT NOT NULL, llm_calls INTEGER NOT NULL, fallbacks INTEGER NOT NULL,
+    prompt_tokens INTEGER NOT NULL, completion_tokens INTEGER NOT NULL, cost REAL NOT NULL,
+    latency REAL NOT NULL, error TEXT)"""  # как на сервере до этапа 6b: без flags и events
+
+
+def test_old_database_is_migrated_and_reflagged(tmp_path, monkeypatch):
+    path = tmp_path / "old.db"
+    conn = sqlite3.connect(path)
+    conn.execute(OLD_SCHEMA)
+    conn.execute("INSERT INTO turns (ts, clinic_id, session_id, turn_no, prompt_version, user_msg,"
+                 " reply, steps, llm_calls, fallbacks, prompt_tokens, completion_tokens, cost,"
+                 " latency) VALUES ('2026-12-11 10:00:00','c','s',1,'v','hi',"
+                 "'You are booked at 9:45 AM','[]',1,0,0,0,0,1.0)")
+    conn.commit()
+    conn.close()
+    monkeypatch.setattr(tracing, "TRACE_DB", path)
+    assert tracing.reflag() == 1
+    row = sqlite3.connect(path).execute("SELECT flags FROM turns").fetchone()
+    assert set(json.loads(row[0])) == {"invented_time", "false_claim"}
