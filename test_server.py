@@ -86,3 +86,8 @@ def test_budget_exhausted_skips_model(monkeypatch):
     r = client.post("/v1/chat", json={"message": "hi"}).json()
     assert r["reply"] == server.FALLBACK_REPLY
     assert server._sessions[r["session_id"]]["agent"].session.turn == 0  # агент не запускался
+
+
+def test_chat_page_served():
+    r = client.get("/")
+    assert r.status_code == 200 and "/v1/chat" in r.text

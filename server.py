@@ -24,7 +24,10 @@ import uuid
 from collections import defaultdict, deque
 from datetime import date
 
+from pathlib import Path
+
 from fastapi import FastAPI, HTTPException, Request
+from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 import db
@@ -117,6 +120,14 @@ class ChatIn(BaseModel):
 class ChatOut(BaseModel):
     session_id: str
     reply: str
+
+
+INDEX_HTML = Path(__file__).parent / "static" / "index.html"
+
+
+@app.get("/", include_in_schema=False)
+def index() -> FileResponse:
+    return FileResponse(INDEX_HTML)
 
 
 @app.get("/health")
