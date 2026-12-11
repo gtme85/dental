@@ -1,4 +1,5 @@
-FROM python:3.12-slim
+# та же версия Python, что в requires-python (pyproject.toml)
+FROM python:3.15-slim
 
 # Время клиники: date.today() и datetime.now() в коде должны давать время Остина, а не UTC.
 # Без этого после 18:00 по Остину бот считал бы, что уже завтра. tzdata нужен для TZ.
@@ -7,7 +8,9 @@ RUN apt-get update && apt-get install -y --no-install-recommends tzdata \
 ENV TZ=America/Chicago
 
 COPY --from=ghcr.io/astral-sh/uv:latest /uv /bin/uv
-ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy
+# UV_PYTHON_DOWNLOADS=never: брать Python из образа. Иначе при несовпадении версий uv скачает
+# свой Python в /root/.local, а процесс от пользователя app не сможет его прочитать.
+ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy UV_PYTHON_DOWNLOADS=never
 
 WORKDIR /app
 # сначала только зависимости: при правке кода этот слой берётся из кэша
