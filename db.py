@@ -1,0 +1,195 @@
+import os
+import random
+import sqlite3
+from datetime import date, datetime, time, timedelta
+from pathlib import Path
+
+# В Docker база лежит в томе (DB_PATH=/app/data/clinic.db), чтобы переживать пересборку образа
+DB_PATH = Path(os.getenv("DB_PATH") or Path(__file__).parent / "clinic.db")
+SLOT_MIN = 30
+FMT = "%Y-%m-%d %H:%M"
+
+# Дни работы (0=Пн ... 5=Сб) — совпадает с clinic_info.md
+PROVIDER_DAYS = {
+    "Dr. Emily Carter": {0, 1, 2, 3},
+    "Dr. James Patel": {0, 2, 4},
+    "Dr. Sofia Nguyen": {1, 3, 5},
+    "Maria Lopez, RDH": {0, 1, 2, 4},
+    "Kevin Brooks, RDH": {1, 2, 3, 5},
+}
+
+DENTISTS = ["Dr. Emily Carter", "Dr. James Patel", "Dr. Sofia Nguyen"]
+HYGIENISTS = ["Maria Lopez, RDH", "Kevin Brooks, RDH"]
+
+# услуга: (длительность в минутах, кто выполняет)
+SERVICES = {
+    "new_patient_visit": (90, DENTISTS),
+    "exam": (30, DENTISTS),
+    "cleaning": (60, HYGIENISTS),
+    "deep_cleaning": (90, HYGIENISTS),
+    "emergency": (30, ["Dr. Emily Carter", "Dr. James Patel"]),
+    "filling": (60, ["Dr. Emily Carter", "Dr. Sofia Nguyen"]),
+    "extraction": (60, ["Dr. James Patel"]),
+    "root_canal": (90, ["Dr. James Patel"]),
+    "crown": (90, ["Dr. Emily Carter"]),
+    "whitening": (90, ["Dr. Emily Carter"]),
+    "implant_consult": (30, ["Dr. James Patel"]),
+    "invisalign_consult": (30, ["Dr. Sofia Nguyen"]),
+    "pediatric_visit": (60, ["Dr. Sofia Nguyen"]),
+}
+
+LUNCH = (time(12), time(13))
+
+
+def clinic_hours(d: date) -> tuple[time, time] | None:
+    wd = d.weekday()
+    if wd <= 3:
+        return time(8), time(17)
+    if wd == 4:
+        return time(8), time(14)
+    if wd == 5 and d.isocalendar().week % 2 == 0:  # суббота через неделю
+        return time(9), time(13)
+    return None
+
+
+def connect() -> sqlite3.Connection:
+    # isolation_level=None: транзакции открываем явно (BEGIN IMMEDIATE) там, где пишем
+    conn = sqlite3.connect(DB_PATH, isolation_level=None)
+    conn.row_factory = sqlite3.Row
+    return conn
+
+
+def init_db(days_ahead: int = 30, seed: int = 42) -> None:
+    conn = connect()
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS appointments (
+            id INTEGER PRIMARY KEY,
+            provider TEXT NOT NULL,
+            service TEXT NOT NULL,
+            start TEXT NOT NULL,          -- 'YYYY-MM-DD HH:MM'
+            end TEXT NOT NULL,
+            patient_name TEXT,
+            patient_phone TEXT,
+            status TEXT NOT NULL DEFAULT 'booked'   -- booked | cancelled
+        )""")
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS callbacks (
+            id INTEGER PRIMARY KEY,
+            created_at TEXT NOT NULL,
+            patient_name TEXT,
+            patient_phone TEXT NOT NULL,
+            reason TEXT NOT NULL,
+            status TEXT NOT NULL DEFAULT 'open'
+        )""")
+    # неудачные проверки личности (телефон + фамилия не совпали) — защита от перебора
+    conn.execute("""
+        CREATE TABLE IF NOT EXISTS lookup_failures (
+            id INTEGER PRIMARY KEY,
+            phone TEXT NOT NULL,
+            ts TEXT NOT NULL
+        )""")
+    if conn.execute("SELECT COUNT(*) FROM appointments").fetchone()[0] == 0:
+        rnd = random.Random(seed)
+        today = date.today()
+        conn.execute("BEGIN")
+        for i in range(days_ahead):
+            d = today + timedelta(days=i)
+            hours = clinic_hours(d)
+            if not hours:
+                continue
+            for provider, days in PROVIDER_DAYS.items():
+                if d.weekday() not in days:
+                    continue
+                t = datetime.combine(d, hours[0])
+                while t < datetime.combine(d, hours[1]):
+                    if rnd.random() < 0.5:
+                        end = t + timedelta(minutes=SLOT_MIN)
+                        conn.execute(
+                            "INSERT INTO appointments (provider, service, start, end, patient_name)"
+                            " VALUES (?, 'existing', ?, ?, 'Existing patient')",
+                            (provider, f"{t:{FMT}}", f"{end:{FMT}}"))
+                    t += timedelta(minutes=SLOT_MIN)
+        conn.execute("COMMIT")
+    conn.close()
+
+
+def free_slots(conn, provider: str, d: date, duration: int,
+               exclude_id: int | None = None) -> list[datetime]:
+    """Свободные старты на день. exclude_id — не считать занятой эту запись (для переноса)."""
+    hours = clinic_hours(d)
+    if not hours or d.weekday() not in PROVIDER_DAYS[provider]:
+        return []
+    sql = ("SELECT start, end FROM appointments"
+           " WHERE provider = ? AND status = 'booked' AND start LIKE ?")
+    params: list = [provider, f"{d:%Y-%m-%d}%"]
+    if exclude_id is not None:
+        sql += " AND id != ?"
+        params.append(exclude_id)
+    busy = [(datetime.strptime(r["start"], FMT), datetime.strptime(r["end"], FMT))
+            for r in conn.execute(sql, params)]
+    if hours[1] == time(17):
+        busy.append((datetime.combine(d, LUNCH[0]), datetime.combine(d, LUNCH[1])))
+
+    dur = timedelta(minutes=duration)
+    t, day_end = datetime.combine(d, hours[0]), datetime.combine(d, hours[1])
+    now = datetime.now()
+    result = []
+    while t + dur <= day_end:
+        overlaps = any(t < b_end and t + dur > b_start for b_start, b_end in busy)
+        if not overlaps and t > now:
+            result.append(t)
+        t += timedelta(minutes=SLOT_MIN)
+    return result
+
+
+def is_slot_free(conn, provider: str, start: datetime, duration: int,
+                 exclude_id: int | None = None) -> bool:
+    return start in free_slots(conn, provider, start.date(), duration, exclude_id)
+
+
+def insert_appointment(conn, provider, service, start: datetime, duration, name, phone) -> int:
+    end = start + timedelta(minutes=duration)
+    cur = conn.execute(
+        "INSERT INTO appointments (provider, service, start, end, patient_name, patient_phone)"
+        " VALUES (?, ?, ?, ?, ?, ?)",
+        (provider, service, f"{start:{FMT}}", f"{end:{FMT}}", name, phone))
+    return cur.lastrowid
+
+
+def get_appointment(conn, appointment_id: int):
+    return conn.execute("SELECT * FROM appointments WHERE id = ?", (appointment_id,)).fetchone()
+
+
+def upcoming_for_phone(conn, phone: str) -> list:
+    return conn.execute(
+        "SELECT * FROM appointments WHERE patient_phone = ? AND status = 'booked'"
+        " AND start >= ? ORDER BY start",
+        (phone, f"{datetime.now():{FMT}}")).fetchall()
+
+
+def set_status(conn, appointment_id: int, status: str) -> None:
+    conn.execute("UPDATE appointments SET status = ? WHERE id = ?", (status, appointment_id))
+
+
+def move_appointment(conn, appointment_id: int, provider: str, start: datetime, duration: int) -> None:
+    end = start + timedelta(minutes=duration)
+    conn.execute("UPDATE appointments SET provider = ?, start = ?, end = ? WHERE id = ?",
+                 (provider, f"{start:{FMT}}", f"{end:{FMT}}", appointment_id))
+
+
+def insert_callback(conn, name: str | None, phone: str, reason: str) -> int:
+    cur = conn.execute(
+        "INSERT INTO callbacks (created_at, patient_name, patient_phone, reason) VALUES (?, ?, ?, ?)",
+        (f"{datetime.now():{FMT}}", name, phone, reason))
+    return cur.lastrowid
+
+
+def record_lookup_failure(conn, phone: str) -> None:
+    conn.execute("INSERT INTO lookup_failures (phone, ts) VALUES (?, ?)",
+                 (phone, datetime.now().isoformat(timespec="seconds")))
+
+
+def recent_lookup_failures(conn, phone: str, hours: int = 24) -> int:
+    since = (datetime.now() - timedelta(hours=hours)).isoformat(timespec="seconds")
+    return conn.execute("SELECT COUNT(*) FROM lookup_failures WHERE phone = ? AND ts >= ?",
+                        (phone, since)).fetchone()[0]

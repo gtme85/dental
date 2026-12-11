@@ -1,0 +1,17 @@
+services:
+  dental:
+    build: .
+    container_name: dental
+    restart: unless-stopped
+    env_file: .env
+    volumes:
+      - dental-data:/app/data  # расписание и аписи переживают пересборку
+    networks: [proxy]          # порты не публикуем наружу толькоч ерез Caddy
+    mem_limit: 300m            # VPS 1.6 Gb общий с ragbot и др.; бот занимает ~100 Mb
+
+volumes:
+  dental-data:
+
+networks:
+  proxy:
+    external: true

@@ -1,0 +1,8 @@
+.env
+.venv/
+__pycache__/
+*.db
+eval_results/
+traces.jsonl
+.git/
+.pytest_cache/

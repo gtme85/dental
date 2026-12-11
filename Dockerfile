@@ -1,0 +1,30 @@
+FROM python:3.13-slim
+
+# Время клиники: date.today() и datetime() в коде дожеы давать время Остина, а не UTC.
+# Без этого после 18:00 по остину бот считал бы, что уже завтра. tzdata нужен для TZ.
+RUN apt-get update && apt-get install -y --no-install-recommends tzdata \
+    && rm -rf /var/lib/apt/lists/*
+ENV TZ=America/Chicago
+
+COPY --from=ghcr.io/astral-sh/uv:latest /uv /bin/uv
+ENV UV_COMPILE_BYTECODE=1 UV_LINK_MODE=copy
+
+WORKDIR /app
+# снчало тольоко зависимости: при правке кода этот слой берется из кэша
+COPY pyproject.toml uv.lock ./
+RUN uv sync --frozen --no-dev --no-install-project
+
+COPY *.py clinic_info.md ./
+
+# не root; папка для базы принадлежит app, том унаследует владельца
+RUN useradd --create-home app && mkdir -p /app/data && chown app /app/data
+USER app
+ENV DB_PATH=/app/data/clinic.db
+
+EXPOSE 8000
+# --workers 1: сессии живут в памяти процесса.
+# --proxy-headers: настояжщий IP пациента из X-Forwarded-For (порт не опубликован
+# запросы приходят только через Caddy, поэтому заголовку можно доверять).
+
+CMD ["/app/.venv/bin/uvicorn", "server:app", "--host", "0.0.0.0", "--port", "8000", \
+     "--workers", "1", "--proxy-headers", "--forwarded-llow-ips", "*"]

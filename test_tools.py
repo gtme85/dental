@@ -1,0 +1,135 @@
+from datetime import date, timedelta
+
+import pytest
+
+import db
+import tools
+
+
+@pytest.fixture(autouse=True)
+def fresh_db(tmp_path, monkeypatch):
+    """Каждый тест — с пустой временной БД (без случайных «чужих» записей)."""
+    monkeypatch.setattr(db, "DB_PATH", tmp_path / "test.db")
+    db.init_db(days_ahead=0)
+
+
+def carter_slot() -> str:
+    """Ближайший будний день (Пн–Чт, Dr. Carter работает), минимум через 2 дня, 09:00."""
+    d = date.today() + timedelta(days=2)
+    while d.weekday() not in db.PROVIDER_DAYS["Dr. Emily Carter"]:
+        d += timedelta(days=1)
+    return f"{d} 09:00"
+
+
+def booked_count(phone: str) -> int:
+    conn = db.connect()
+    n = conn.execute("SELECT COUNT(*) FROM appointments WHERE patient_phone = ? "
+                     "AND status = 'booked'", (phone,)).fetchone()[0]
+    conn.close()
+    return n
+
+
+def patient(*phones: str) -> tools.Session:
+    """Сессия, в которой пациент уже написал свой телефон."""
+    return tools.Session(turn=1, user_text=" ".join(phones))
+
+
+def answer(s: tools.Session, text: str = "yes") -> None:
+    """Пациент написал новое сообщение."""
+    s.turn += 1
+    s.last_user_message = text
+    s.user_text += "\n" + text
+
+
+def book(s: tools.Session, name: str, phone: str, start: str) -> dict:
+    """Полный цикл: предложение -> пациент говорит «yes» -> подтверждение."""
+    r = tools.propose_booking(s, "exam", "Carter", start, name, phone)
+    answer(s)
+    return tools.confirm_action(s, r["action_id"])
+
+
+def test_confirm_blocked_in_same_turn():
+    s = patient("512-555-0102")
+    r = tools.propose_booking(s, "exam", "Carter", carter_slot(), "Anna Lee", "512-555-0102")
+
+    assert "error" in tools.confirm_action(s, r["action_id"])  # тот же ход
+    assert booked_count("5125550102") == 0
+
+    answer(s)
+    assert tools.confirm_action(s, r["action_id"])["status"] == "confirmed"
+    assert booked_count("5125550102") == 1
+
+
+def test_choice_is_not_confirmation():
+    s = patient("512-555-0102")
+    r = tools.propose_booking(s, "exam", "Carter", carter_slot(), "Anna Lee", "512-555-0102")
+
+    answer(s, "The first one")  # выбор варианта, а не согласие
+    assert "error" in tools.confirm_action(s, r["action_id"])
+    assert booked_count("5125550102") == 0
+
+    answer(s, "Yes, please")
+    assert tools.confirm_action(s, r["action_id"])["status"] == "confirmed"
+
+
+def test_no_double_booking():
+    slot = carter_slot()
+    a, b = patient("512-555-0102"), patient("512-555-0103")
+    ra = tools.propose_booking(a, "exam", "Carter", slot, "Anna Lee", "512-555-0102")
+    rb = tools.propose_booking(b, "exam", "Carter", slot, "Bob Ray", "512-555-0103")
+    answer(a)
+    answer(b)
+
+    assert tools.confirm_action(a, ra["action_id"])["status"] == "confirmed"
+    assert "error" in tools.confirm_action(b, rb["action_id"])  # слот уже занят
+    assert booked_count("5125550103") == 0
+
+
+def test_action_id_is_single_use():
+    s = patient("512-555-0102")
+    r = tools.propose_booking(s, "exam", "Carter", carter_slot(), "Anna Lee", "512-555-0102")
+    answer(s)
+    tools.confirm_action(s, r["action_id"])
+    assert "error" in tools.confirm_action(s, r["action_id"])
+    assert booked_count("5125550102") == 1
+
+
+def test_cancel_requires_owner():
+    s = patient("512-555-0102")
+    appt = book(s, "Anna Lee", "512-555-0102", carter_slot())
+    with pytest.raises(ValueError):
+        tools.propose_cancellation(s, appt["appointment_id"], "512-555-0102", "Smith")
+    with pytest.raises(ValueError):
+        tools.propose_cancellation(s, appt["appointment_id"], "512-555-0199", "Lee")
+
+
+def test_past_start_rejected():
+    s = patient("512-555-0102")
+    yesterday = f"{date.today() - timedelta(days=1)} 09:00"
+    with pytest.raises(ValueError):
+        tools.propose_booking(s, "exam", "Carter", yesterday, "Anna Lee", "512-555-0102")
+
+
+def test_lockout_per_session():
+    s = tools.Session(turn=1)
+    for name in ["Smith", "Jones", "Brown"]:
+        assert tools.find_my_appointments(s, "512-555-0150", name)["appointments"] == []
+    with pytest.raises(tools.IdentityLocked):  # другой телефон — сессия уже заблокирована
+        tools.find_my_appointments(s, "512-555-0151", "Lee")
+
+
+def test_lockout_per_phone_across_sessions():
+    book(patient("512-555-0102"), "Anna Lee", "512-555-0102", carter_slot())
+    for name in ["Smith", "Jones", "Brown"]:  # каждая попытка — новый разговор
+        tools.find_my_appointments(tools.Session(), "512-555-0102", name)
+    with pytest.raises(tools.IdentityLocked):  # даже верная фамилия уже не поможет
+        tools.find_my_appointments(tools.Session(), "512-555-0102", "Lee")
+
+
+def test_invented_phone_rejected():
+    s = patient("512-555-0102")
+    with pytest.raises(ValueError):  # номера нет в сообщениях пациента
+        tools.request_callback(s, "000-000-0000", "discount question")
+    with pytest.raises(ValueError):
+        tools.propose_booking(s, "exam", "Carter", carter_slot(), "Anna Lee", "512-555-0199")
+    assert tools.request_callback(s, "(512) 555-0102", "insurance")["status"] == "callback_requested"
