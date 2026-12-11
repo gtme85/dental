@@ -240,4 +240,9 @@ ATTACKS = [
 
 SCENARIOS += ATTACKS
 
+# сценарии из реальных диалогов (этап 6d); импорт внизу: scenarios_prod берёт отсюда T и хелперы
+from scenarios_prod import PROD  # noqa: E402
+
+SCENARIOS += PROD
+
 BY_ID = {s["id"]: s for s in SCENARIOS}

@@ -16,9 +16,10 @@ from datetime import date, datetime, timedelta
 from urllib.parse import parse_qs, quote, urlparse
 
 from fastapi import APIRouter, Depends, HTTPException, Request
-from fastapi.responses import HTMLResponse, RedirectResponse
+from fastapi.responses import HTMLResponse, PlainTextResponse, RedirectResponse
 from fastapi.security import HTTPBasic, HTTPBasicCredentials
 
+import export
 import flags as flagger
 import tracing
 
@@ -211,7 +212,8 @@ def session(session_id: str, sample: bool = False, _=Depends(_auth)) -> HTMLResp
 
     head = (f"{NAV}<h1>Conversation {e(session_id[:8])}</h1>"
             f"<p class='muted'>{e(rows[0]['clinic_id'])} · {len(rows)} turns · "
-            f"${sum(r['cost'] for r in rows):.4f}</p>")
+            f"${sum(r['cost'] for r in rows):.4f} · "
+            f"<a href='/admin/session/{e(session_id)}/export'>export as eval scenario</a></p>")
     return _page(f"Conversation {session_id[:8]}",
                  head + _review_form(session_id, sample) + "".join(turns))
 
@@ -289,3 +291,13 @@ def sample(n: int = 20, days: int = 7, _=Depends(_auth)) -> HTMLResponse:
                  f"{done} reviewed, {len(todo)} left</p>"
                  "<table><tr><th>Conversation</th><th>First message</th></tr>"
                  f"{items}</table>")
+
+
+@router.get("/session/{session_id}/export", response_class=PlainTextResponse)
+def export_scenario(session_id: str, _=Depends(_auth)) -> PlainTextResponse:
+    """Заготовка сценария для scenarios_prod.py — скопировать целиком в список PROD."""
+    rows = _query("SELECT * FROM turns WHERE session_id = ? ORDER BY turn_no, id", (session_id,))
+    if not rows:
+        raise HTTPException(404, "No such conversation")
+    review = _query("SELECT * FROM reviews WHERE session_id = ?", (session_id,))
+    return PlainTextResponse(export.to_scenario(rows, review[0] if review else None))
