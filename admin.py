@@ -21,6 +21,7 @@ from fastapi.security import HTTPBasic, HTTPBasicCredentials
 
 import export
 import flags as flagger
+import report
 import tracing
 
 router = APIRouter(prefix="/admin", include_in_schema=False)
@@ -29,7 +30,8 @@ _basic = HTTPBasic(realm="dental-admin", auto_error=False)
 SLOW_SEC = flagger.SLOW_SEC
 PROBLEMS = [f for f, sev in flagger.SEVERITY.items() if sev != "low"]
 ABANDON_MIN = 30  # запись предложена, «да» нет, и пациент молчит дольше — брошена
-NAV = ("<p><a href='/admin'>Conversations</a> · <a href='/admin/sample'>Weekly sample</a></p>")
+NAV = ("<p><a href='/admin'>Conversations</a> · <a href='/admin/sample'>Weekly sample</a>"
+       " · <a href='/admin/report'>Monthly report</a></p>")
 
 
 def _auth(creds: HTTPBasicCredentials | None = Depends(_basic)) -> None:
@@ -202,6 +204,8 @@ def session(session_id: str, sample: bool = False, _=Depends(_auth)) -> HTMLResp
                 f"${r['cost']:.5f} · prompt {e(r['prompt_version'])}"
                 + (f" · <span class='warn'>{r['fallbacks']} fallback</span>" if r["fallbacks"] else "")
                 + (f" · <span class='bad'>{e(r['error'])}</span>" if r["error"] else ""))
+        if r["redacted"]:
+            meta += f" · <span class='muted'>text deleted after {tracing.RETENTION_DAYS} days</span>"
         turns.append(
             f"<div class='turn'><div class='muted'>Turn {r['turn_no']} · {meta}</div>"
             f"<div>{_badges(json.loads(r['flags']))}"
@@ -299,5 +303,82 @@ def export_scenario(session_id: str, _=Depends(_auth)) -> PlainTextResponse:
     rows = _query("SELECT * FROM turns WHERE session_id = ? ORDER BY turn_no, id", (session_id,))
     if not rows:
         raise HTTPException(404, "No such conversation")
+    if any(r["redacted"] for r in rows):
+        raise HTTPException(410, "Conversation text was deleted by the retention policy")
     review = _query("SELECT * FROM reviews WHERE session_id = ?", (session_id,))
     return PlainTextResponse(export.to_scenario(rows, review[0] if review else None))
+
+
+REPORT_CSS = """
+.cards{display:flex;gap:12px;flex-wrap:wrap;margin:12px 0}
+.card{background:#fff;border:1px solid #e2ddd2;border-radius:8px;padding:10px 16px;min-width:130px}
+.card b{display:block;font-size:24px;color:#2f5d4a} .card span{font-size:12px;color:#6b746e}
+.bar{background:#2f5d4a;height:12px;border-radius:2px;display:inline-block;vertical-align:middle}
+h2{font-size:16px;margin:24px 0 8px} table.r{width:auto;min-width:360px}
+@media print{.noprint{display:none}}
+"""
+
+
+def _table(rows: list[tuple], head: tuple) -> str:
+    if not rows:
+        return "<p class='muted'>none</p>"
+    return ("<table class='r'><tr>" + "".join(f"<th>{e(h)}</th>" for h in head) + "</tr>"
+            + "".join("<tr>" + "".join(f"<td>{c}</td>" for c in row) + "</tr>" for row in rows)
+            + "</table>")
+
+
+@router.get("/report", response_class=HTMLResponse)
+def monthly_report(month: str = "", client: bool = False, _=Depends(_auth)) -> HTMLResponse:
+    month = month or date.today().strftime("%Y-%m")
+    try:
+        datetime.strptime(month, "%Y-%m")
+    except ValueError:
+        raise HTTPException(400, "month must be YYYY-MM")
+    r = report.build(month)
+    title = f"{tracing.CLINIC_ID} · {datetime.strptime(month, '%Y-%m'):%B %Y}"
+    conv = r["conversations"] or 1
+    cards = "".join(f"<div class='card'><b>{v}</b><span>{e(k)}</span></div>" for k, v in [
+        ("conversations", r["conversations"]),
+        ("outside office hours", f"{r['after_hours']} ({100 * r['after_hours'] // conv}%)"),
+        ("appointments booked", r["booked"]), ("rescheduled", r["rescheduled"]),
+        ("cancelled", r["cancelled"]), ("callback requests for staff", r["callbacks"])])
+    peak = max(r["by_day"].values(), default=1)
+    days = _table([(e(d), f"<span class='bar' style='width:{120 * n // peak}px'></span> {n}")
+                   for d, n in r["by_day"].items()], ("Day", "Conversations"))
+    clinic_part = (f"<h1>{e(title)}</h1><div class='cards'>{cards}</div>"
+                   "<h2>Appointments booked by service</h2>"
+                   + _table([(e(s), n) for s, n in r["by_service"].items()], ("Service", "Booked"))
+                   + f"<h2>Conversations per day</h2>{days}")
+    if client:
+        return _page(title, f"<style>{REPORT_CSS}</style>{clinic_part}")
+
+    sev = flagger.SEVERITY
+    sample = (f"<b>{r['sample_problems']} of {r['sample_reviewed']}</b>"
+              + (f" ({100 * r['sample_problems'] // r['sample_reviewed']}%)" if r["sample_reviewed"] else "")
+              + " had a problem"
+              + (" (too few to judge: aim for 20+ a week)" if r["sample_reviewed"] < 20 else ""))
+    internal = (
+        "<h2>Internal — not for the clinic</h2><div class='cards'>"
+        + "".join(f"<div class='card'><b>{v}</b><span>{e(k)}</span></div>" for k, v in [
+            ("conversations with problem flags", r["problem_sessions"]),
+            ("abandoned bookings", r["abandoned"]),
+            ("model cost", f"${r['cost']:.2f}"),
+            ("cost per conversation", f"${r['cost'] / conv:.4f}"),
+            ("turn latency p50 / p95", f"{r['latency_p50']:.1f} / {r['latency_p95']:.1f} s"),
+            ("fallbacks / errors", f"{r['fallbacks']} / {r['errors']}")])
+        + "</div><h2>Flags (conversations)</h2>"
+        + _table([(f"<span class='flag {sev.get(f, 'low')}'>{e(f)}</span>", n)
+                  for f, n in sorted(r["flagged"].items(),
+                                     key=lambda x: (("high", "medium", "low").index(sev.get(x[0], "low")),
+                                                    -x[1]))], ("Flag", "Conversations"))
+        + f"<h2>Review</h2><p>Reviewed {r['reviewed']} conversations. "
+          f"Random sample: {sample}. This is the best estimate of real quality.</p>"
+        + _table([(e(c), n) for c, n in r["review_problems"].most_common()], ("Problem category", "Conversations"))
+        + "<h2>Prompt versions in use</h2>"
+        + _table([(e(v), e(x["first"]), x["turns"]) for v, x in r["versions"].items()],
+                 ("Version", "First seen", "Turns")))
+    picker = (f"<form class='noprint'><input type='month' name='month' value='{e(month)}'>"
+              f"<button>Show</button> <a href='/admin/report?month={e(month)}&client=1'>"
+              "client version (print or save as PDF)</a></form>")
+    return _page(f"Report {month}", f"<style>{REPORT_CSS}</style><div class='noprint'>{NAV}</div>"
+                 f"{picker}{clinic_part}{internal}")

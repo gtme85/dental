@@ -53,6 +53,8 @@ def events(steps: list[dict]) -> list[str]:
             out.append("proposed")
         elif s["tool"] == "confirm_action" and r.get("status") in DONE:
             out.append(DONE[r["status"]])
+            if r["status"] == "confirmed" and r.get("service"):
+                out.append(f"service:{r['service']}")  # для сводки: сколько чисток, экстренных…
         elif s["tool"] == "request_callback" and r.get("status") == "callback_requested":
             out.append("callback")
     return out

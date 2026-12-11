@@ -18,8 +18,12 @@ tracing. Write-up with results and design decisions: **[case_study.md](case_stud
 - **Models:** Qwen4-35B-A3B as primary with a 15 s timeout, falling back to Claude Haiku 5.5 (`llm.py`).
 - **API** (`server.py`): one in-memory session per patient, per-IP rate limits and a daily model budget.
   It also serves the chat page (`static/index.html`).
-- **Tracing** (`tracing.py`): every turn goes to `traces.db` with phone numbers masked; 30-day retention.
-  A password-protected viewer at `/admin` (`admin.py`) lists conversations and shows each turn's tool calls.
+- **Tracing** (`tracing.py`): every turn goes to `traces.db` with phone numbers masked, automatic flags
+  (`flags.py`) and events (booked, cancelled, callback…). After 30 days the conversation text is erased;
+  the numbers stay for reports.
+- **Admin** at `/admin` (`admin.py`, password-protected): conversation list with flag filters, each turn's
+  tool calls, OK/problem review marks, a weekly random sample, export of a conversation into an eval
+  scenario (`export.py` → `scenarios_prod.py`), and a monthly report for the clinic (`report.py`).
 
 ## Run locally
 
@@ -55,7 +59,7 @@ The schedule database (`clinic.db`) is created with demo appointments on first s
 | `DAILY_BUDGET_USD` | `5` | model spend cap for the whole server per day |
 | `CLINIC_ID` | `maple-grove` | written to every trace |
 | `ADMIN_PASSWORD` | — | enables the trace viewer at `/admin` (login `admin`); unset = viewer off |
-| `TRACE_RETENTION_DAYS` | `30` | traces older than this are deleted |
+| `TRACE_RETENTION_DAYS` | `30` | conversation text older than this is erased; metrics are kept |
 | `DB_PATH` / `TRACE_DB` | next to the code | database files (in Docker: `/app/data/`) |
 
 ## Tests and evals
@@ -105,9 +109,6 @@ test_*.py       unit tests
 
 A US clinic needs HIPAA compliance, an LLM provider that signs a BAA, and integration with its
 practice-management system instead of the demo SQLite schedule.
-
-
-
 
 
 

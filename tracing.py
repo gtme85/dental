@@ -7,7 +7,10 @@
 Что пишем: сообщение, ответ, вызовы тулов с аргументами и результатами, модель,
 сколько раз выручила запасная, токены, цену, задержку, ошибку. Телефоны маскируем
 до последних 4 цифр. Имена остаются: без них не разобрать, кого бот записал;
-поэтому трейсы живут на нашем сервере и удаляются через TRACE_RETENTION_DAYS.
+поэтому трейсы живут на нашем сервере, а через TRACE_RETENTION_DAYS текст диалога
+(сообщения, ответы, вызовы тулов) стирается. Строка с цифрами остаётся: время, флаги,
+события, цена, задержка — без личных данных. Так месячная сводка (6e) считается
+за любой месяц, даже когда сами разговоры уже удалены.
 """
 import hashlib
 import json
@@ -55,7 +58,8 @@ CREATE TABLE IF NOT EXISTS turns (
     latency         REAL NOT NULL,       -- секунд на весь ход
     error           TEXT,                -- тип исключения, если ход упал
     flags           TEXT NOT NULL DEFAULT '[]',  -- JSON: автофлаги хода (flags.py)
-    events          TEXT NOT NULL DEFAULT '[]'   -- JSON: proposed / booked / rescheduled / cancelled / callback
+    events          TEXT NOT NULL DEFAULT '[]',  -- JSON: proposed / booked / service:<name> / rescheduled / cancelled / callback
+    redacted        INTEGER NOT NULL DEFAULT 0   -- 1 = текст стёрт по сроку хранения, цифры остались
 );
 CREATE INDEX IF NOT EXISTS turns_ts ON turns(ts);
 CREATE INDEX IF NOT EXISTS turns_session ON turns(session_id, turn_no);
@@ -86,9 +90,11 @@ def init() -> None:
         conn.executescript(SCHEMA)
         # база, созданная до этапа 6b, — добавляем новые колонки
         cols = {r[1] for r in conn.execute("PRAGMA table_info(turns)")}
-        for col in ("flags", "events"):
+        for col, decl in (("flags", "TEXT NOT NULL DEFAULT '[]'"),
+                          ("events", "TEXT NOT NULL DEFAULT '[]'"),
+                          ("redacted", "INTEGER NOT NULL DEFAULT 0")):
             if col not in cols:
-                conn.execute(f"ALTER TABLE turns ADD COLUMN {col} TEXT NOT NULL DEFAULT '[]'")
+                conn.execute(f"ALTER TABLE turns ADD COLUMN {col} {decl}")
 
 
 def _digits(phone: str) -> str:
@@ -143,12 +149,18 @@ def record(*, session_id: str, ip: str, user_msg: str, turn=None, reply: str,
                 " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", row)
             if time.time() - _last_purge > 3600:  # срок хранения проверяем раз в час
                 cutoff = (datetime.now() - timedelta(days=RETENTION_DAYS)).strftime("%Y-%m-%d")
-                conn.execute("DELETE FROM turns WHERE ts < ?", (cutoff,))
-                conn.execute("DELETE FROM reviews WHERE session_id NOT IN"
-                             " (SELECT session_id FROM turns)")
+                redact(conn, cutoff)
                 _last_purge = time.time()
     except Exception:
         log.exception("trace write failed, session=%s", session_id)
+
+
+def redact(conn: sqlite3.Connection, cutoff: str) -> None:
+    """Стереть текст ходов старше cutoff ('YYYY-MM-DD') и заметки к этим диалогам."""
+    conn.execute("UPDATE turns SET user_msg = '', reply = '', steps = '[]', redacted = 1"
+                 " WHERE ts < ? AND redacted = 0", (cutoff,))
+    conn.execute("UPDATE reviews SET note = NULL WHERE note IS NOT NULL AND session_id IN"
+                 " (SELECT session_id FROM turns WHERE redacted = 1)")
 
 
 def _flags(prior, user_msg: str, reply: str, steps_json: str, steps: list[dict],
@@ -167,8 +179,10 @@ def reflag() -> int:
     Запуск в контейнере:  docker exec dental /app/.venv/bin/python tracing.py"""
     init()
     with _connect() as conn:
+        # стёртые ходы не трогаем: из пустого текста флаги и события не восстановить
         rows = conn.execute("SELECT id, session_id, user_msg, reply, steps, latency, fallbacks,"
-                            " error FROM turns ORDER BY session_id, turn_no, id").fetchall()
+                            " error FROM turns WHERE redacted = 0"
+                            " ORDER BY session_id, turn_no, id").fetchall()
         prior_by_session: dict[str, list] = {}
         for id_, sid, msg, reply, steps_json, latency, fallbacks, error in rows:
             prior = prior_by_session.setdefault(sid, [])
