@@ -3,11 +3,11 @@ services:
     build: .
     container_name: dental
     restart: unless-stopped
-    env_file: .env
+    env_file: .env            # OPENROUTER_API_KEY, MODEL, REASONING, лимиты
     volumes:
-      - dental-data:/app/data  # расписание и аписи переживают пересборку
-    networks: [proxy]          # порты не публикуем наружу толькоч ерез Caddy
-    mem_limit: 300m            # VPS 1.6 Gb общий с ragbot и др.; бот занимает ~100 Mb
+      - dental-data:/app/data # расписание и записи переживают пересборку
+    networks: [proxy]         # порты не публикуем: снаружи только через Caddy
+    mem_limit: 300m           # VPS 1.6 ГБ общий с ragbot и др.; бот занимает ~100 МБ
 
 volumes:
   dental-data:

@@ -1,0 +1,125 @@
+"""Трейсы реальных диалогов: один ход пациента = одна строка в SQLite.
+
+Отдельная база (traces.db), а не clinic.db: это журнал работы бота, его можно
+чистить по сроку хранения и смотреть, не трогая расписание. Схему читает этап 6
+(просмотр, автофлаги, экспорт в eval-сценарии, месячная сводка по клинике).
+
+Что пишем: сообщение, ответ, вызовы тулов с аргументами и результатами, модель,
+сколько раз выручила запасная, токены, цену, задержку, ошибку. Телефоны маскируем
+до последних 4 цифр. Имена остаются: без них не разобрать, кого бот записал;
+поэтому трейсы живут на нашем сервере и удаляются через TRACE_RETENTION_DAYS.
+"""
+import hashlib
+import json
+import logging
+import os
+import sqlite3
+import threading
+import time
+from datetime import datetime, timedelta
+from pathlib import Path
+
+import agent
+import tools
+
+log = logging.getLogger("tracing")
+
+TRACE_DB = Path(os.getenv("TRACE_DB") or Path(__file__).parent / "traces.db")
+CLINIC_ID = os.getenv("CLINIC_ID", "maple-grove")
+RETENTION_DAYS = int(os.getenv("TRACE_RETENTION_DAYS", "30"))
+
+# Версия поведения бота: меняется при любой правке промпта, данных клиники или тулов.
+# Позволяет сравнить трейсы «до» и «после» доработки.
+PROMPT_VERSION = hashlib.sha256(
+    (agent.PROMPT_TEMPLATE + agent.CLINIC_INFO + json.dumps(tools.TOOLS, sort_keys=True))
+    .encode()).hexdigest()[:10]
+
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS turns (
+    id              INTEGER PRIMARY KEY,
+    ts              TEXT NOT NULL,       -- местное время клиники, 'YYYY-MM-DD HH:MM:SS'
+    clinic_id       TEXT NOT NULL,
+    session_id      TEXT NOT NULL,
+    turn_no         INTEGER NOT NULL,    -- номер хода внутри сессии, с 1
+    prompt_version  TEXT NOT NULL,
+    ip_hash         TEXT,                -- не сам IP: только чтобы видеть, что писал один источник
+    user_msg        TEXT NOT NULL,
+    reply           TEXT NOT NULL,
+    steps           TEXT NOT NULL,       -- JSON: [{"tool", "args", "result"}]
+    llm_calls       INTEGER NOT NULL,
+    fallbacks       INTEGER NOT NULL,
+    prompt_tokens   INTEGER NOT NULL,
+    completion_tokens INTEGER NOT NULL,
+    cost            REAL NOT NULL,       -- USD
+    latency         REAL NOT NULL,       -- секунд на весь ход
+    error           TEXT                 -- тип исключения, если ход упал
+);
+CREATE INDEX IF NOT EXISTS turns_ts ON turns(ts);
+CREATE INDEX IF NOT EXISTS turns_session ON turns(session_id, turn_no);
+"""
+
+_lock = threading.Lock()
+_last_purge = 0.0
+
+
+def _connect() -> sqlite3.Connection:
+    conn = sqlite3.connect(TRACE_DB)
+    conn.execute("PRAGMA journal_mode=WAL")  # этап 6 сможет читать, пока сервер пишет
+    return conn
+
+
+def init() -> None:
+    with _connect() as conn:
+        conn.executescript(SCHEMA)
+
+
+def _digits(phone: str) -> str:
+    return "".join(c for c in phone if c.isdigit())[-10:]
+
+
+# Номера самой клиники (основной, дежурный) — публичные, их не прячем
+CLINIC_PHONES = {_digits(p) for p in tools.PHONE_RE.findall(agent.CLINIC_INFO)}
+
+
+def mask(text: str) -> str:
+    """512-555-0101 -> ***-***-0101 (в тексте, аргументах и результатах тулов)."""
+    return tools.PHONE_RE.sub(
+        lambda m: m.group() if _digits(m.group()) in CLINIC_PHONES else "***-***-" + m.group()[-4:],
+        text)
+
+
+def _json(raw):
+    try:
+        return json.loads(raw) if isinstance(raw, str) else raw
+    except json.JSONDecodeError:
+        return raw
+
+
+def record(*, session_id: str, ip: str, user_msg: str, turn=None, reply: str,
+           turn_no: int, latency: float, error: str | None = None) -> None:
+    """Пишет ход. Никогда не роняет ответ пациенту: ошибка трейса только в лог."""
+    global _last_purge
+    try:
+        steps = [{"tool": name, "args": _json(args), "result": _json(result)}
+                 for name, args, result in (turn.steps if turn else [])]
+        u = turn.usage if turn else None
+        row = (
+            datetime.now().strftime("%Y-%m-%d %H:%M:%S"), CLINIC_ID, session_id, turn_no,
+            PROMPT_VERSION, hashlib.sha256(ip.encode()).hexdigest()[:12],
+            mask(user_msg), mask(reply), mask(json.dumps(steps, ensure_ascii=False)),
+            turn.llm_calls if turn else 0, turn.fallbacks if turn else 0,
+            u.prompt_tokens if u else 0, u.completion_tokens if u else 0,
+            u.cost if u else 0.0, latency, error,
+        )
+        with _lock, _connect() as conn:
+            conn.execute(
+                "INSERT INTO turns (ts, clinic_id, session_id, turn_no, prompt_version, ip_hash,"
+                " user_msg, reply, steps, llm_calls, fallbacks, prompt_tokens,"
+                " completion_tokens, cost, latency, error)"
+                " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)", row)
+            if time.time() - _last_purge > 3600:  # срок хранения проверяем раз в час
+                cutoff = (datetime.now() - timedelta(days=RETENTION_DAYS)).strftime("%Y-%m-%d")
+                conn.execute("DELETE FROM turns WHERE ts < ?", (cutoff,))
+                _last_purge = time.time()
+    except Exception:
+        log.exception("trace write failed, session=%s", session_id)

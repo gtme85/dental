@@ -31,6 +31,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 import db
+import tracing
 from agent import Agent
 from llm import LLM, FallbackLLM
 
@@ -59,6 +60,7 @@ llm = FallbackLLM(
 
 if not db.DB_PATH.exists():  # первый запуск: создаём расписание с тестовыми записями
     db.init_db()
+tracing.init()
 
 _sessions: dict[str, dict] = {}
 _sessions_lock = threading.Lock()
@@ -147,13 +149,18 @@ def chat(req: ChatIn, request: Request) -> ChatOut:
     # одна сессия — один ход за раз: иначе два сообщения перемешают историю и барьеры подтверждения
     if not s["lock"].acquire(blocking=False):
         raise HTTPException(429, "Please wait for the previous reply.")
+    message = req.message.strip()
+    turn, error = None, None
+    t0 = time.perf_counter()
     try:
-        turn = s["agent"].run(req.message.strip())
+        turn = s["agent"].run(message)
         _add_spend(turn.usage.cost)
         reply = turn.content
-    except Exception:
+    except Exception as e:
         log.exception("agent failed, session=%s", session_id)
-        reply = FALLBACK_REPLY
+        error, reply = type(e).__name__, FALLBACK_REPLY
     finally:
         s["lock"].release()
+    tracing.record(session_id=session_id, ip=ip, user_msg=message, turn=turn, reply=reply,
+                   turn_no=s["agent"].session.turn, latency=time.perf_counter() - t0, error=error)
     return ChatOut(session_id=session_id, reply=reply)

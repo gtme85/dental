@@ -6,8 +6,12 @@ os.environ.setdefault("OPENROUTER_API_KEY", "test")  # server создаёт LLM
 import pytest
 from fastapi.testclient import TestClient
 
+import json
+import sqlite3
+
 import db
 import server
+import tracing
 from llm import Response
 
 
@@ -27,6 +31,10 @@ class BrokenLLM:
 def setup(tmp_path, monkeypatch):
     monkeypatch.setattr(db, "DB_PATH", tmp_path / "test.db")
     db.init_db(days_ahead=0)
+    monkeypatch.setattr(tracing, "TRACE_DB", tmp_path / "traces.db")
+    # номера клиники берутся из clinic_info.md; фиксируем их, чтобы тест не зависел от файла
+    monkeypatch.setattr(tracing, "CLINIC_PHONES", {"5125550142", "5125550199"})
+    tracing.init()
     monkeypatch.setattr(server, "llm", FakeLLM())
     server._sessions.clear()
     server._hits.clear()
@@ -91,3 +99,32 @@ def test_budget_exhausted_skips_model(monkeypatch):
 def test_chat_page_served():
     r = client.get("/")
     assert r.status_code == 200 and "/v1/chat" in r.text
+
+
+def traces() -> list[dict]:
+    conn = sqlite3.connect(tracing.TRACE_DB)
+    conn.row_factory = sqlite3.Row
+    return [dict(r) for r in conn.execute("SELECT * FROM turns ORDER BY id")]
+
+
+def test_turns_are_traced_with_masked_phone():
+    r = client.post("/v1/chat", json={"message": "I'm Anna Lee, 512-555-0102"}).json()
+    client.post("/v1/chat", json={"session_id": r["session_id"], "message": "thanks"})
+    rows = traces()
+    assert [t["turn_no"] for t in rows] == [1, 2]
+    assert rows[0]["user_msg"] == "I'm Anna Lee, ***-***-0102"
+    assert rows[0]["session_id"] == r["session_id"] and rows[0]["error"] is None
+    assert json.loads(rows[0]["steps"]) == []
+
+
+def test_failed_turn_is_traced(monkeypatch):
+    monkeypatch.setattr(server, "llm", BrokenLLM())
+    client.post("/v1/chat", json={"message": "hi"})
+    row = traces()[0]
+    assert row["error"] == "TimeoutError" and row["reply"] == server.FALLBACK_REPLY
+
+
+def test_mask_tool_results():
+    assert tracing.mask('{"patient_phone": "5125550101"}') == '{"patient_phone": "***-***-0101"}'
+    assert tracing.mask("2026-12-15 14:00") == "2026-12-15 14:00"  # даты не трогаем
+    assert tracing.mask("call (512) 555-0142") == "call (512) 555-0142"  # номер клиники публичный

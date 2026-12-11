@@ -23,7 +23,8 @@ COPY static ./static
 # не root; папка для базы принадлежит app, том унаследует владельца
 RUN useradd --create-home app && mkdir -p /app/data && chown app /app/data
 USER app
-ENV DB_PATH=/app/data/clinic.db
+# обе базы в /app/data — туда смонтирован том, они переживают пересборку
+ENV DB_PATH=/app/data/clinic.db TRACE_DB=/app/data/traces.db
 
 EXPOSE 8000
 # --workers 1: сессии живут в памяти процесса.
