@@ -60,8 +60,7 @@ llm = FallbackLLM(
     fallback=LLM(FALLBACK_MODEL, reasoning=FALLBACK_REASONING, timeout=20, max_retries=1),
 )
 
-if not db.DB_PATH.exists():  # первый запуск: создаём расписание с тестовыми записями
-    db.init_db()
+db.init_db()  # каждый старт: создаёт недостающие таблицы; расписание — только если база пустая
 tracing.init()
 
 _sessions: dict[str, dict] = {}

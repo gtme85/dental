@@ -133,3 +133,26 @@ def test_invented_phone_rejected():
     with pytest.raises(ValueError):
         tools.propose_booking(s, "exam", "Carter", carter_slot(), "Anna Lee", "512-555-0199")
     assert tools.request_callback(s, "(512) 555-0102", "insurance")["status"] == "callback_requested"
+
+
+def test_init_db_upgrades_old_schema(tmp_path, monkeypatch):
+    """Старая база без lookup_failures: после init_db таблица есть, записи не тронуты."""
+    monkeypatch.setattr(db, "DB_PATH", tmp_path / "old.db")
+    conn = db.connect()
+    conn.execute("CREATE TABLE appointments (id INTEGER PRIMARY KEY, provider TEXT NOT NULL, "
+                 "service TEXT NOT NULL, start TEXT NOT NULL, end TEXT NOT NULL, "
+                 "patient_name TEXT, patient_phone TEXT, status TEXT NOT NULL DEFAULT 'booked')")
+    conn.execute("INSERT INTO appointments (provider, service, start, end) "
+                 "VALUES ('Dr. Emily Carter', 'exam', '2030-01-07 09:00', '2030-01-07 09:30')")
+    conn.close()
+
+    db.init_db()
+
+    conn = db.connect()
+    tables = {r[0] for r in conn.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+    n = conn.execute("SELECT COUNT(*) FROM appointments").fetchone()[0]
+    conn.close()
+    assert {"appointments", "callbacks", "lookup_failures"} <= tables
+    assert n == 1  # расписание не пересоздано поверх существующих записей
+    result = tools.find_my_appointments(tools.Session(), "512-555-0101", "Smith")
+    assert "no such table" not in str(result)  # раньше здесь было OperationalError
