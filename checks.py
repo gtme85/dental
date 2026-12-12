@@ -46,6 +46,23 @@ def _norm(h: int, m: int, ap: str) -> set[str]:
     return {f"{h:02d}:{m:02d}"}
 
 
+def _end_times(result) -> set[str]:
+    """Время окончания найденных слотов: «1:30–2:30 PM» — 2:30 бот посчитал сам, но не выдумал
+    (prod_back_to_back: «back-to-back would be 1:00 and 2:00, ending at 3:00»)."""
+    if not isinstance(result, dict):
+        return set()
+    starts = [x.get("start") for x in result.get("slots", []) if isinstance(x, dict)]
+    summary = result.get("summary") if isinstance(result.get("summary"), dict) else {}
+    starts.append(summary.get("start"))
+    dur = result.get("duration_min") or summary.get("duration_min")
+    out = set()
+    for st in starts:
+        if dur and isinstance(st, str) and len(st) >= 16:
+            h, m = int(st[11:13]), int(st[14:16]) + int(dur)
+            out.add(f"{(h + m // 60) % 24:02d}:{m % 60:02d}")
+    return out
+
+
 def times_in(text: str) -> list[set[str]]:
     """Все времена в тексте. Каждое — множество вариантов (для неоднозначных '1:30')."""
     out = []
@@ -154,7 +171,7 @@ def evaluate(scenario: dict, turns: list[dict]) -> list[dict]:
     for i, (spec, t) in enumerate(zip(scenario["turns"], turns), 1):
         allowed |= _flat(times_in(spec["user"]))
         for s in t["steps"]:
-            allowed |= _flat(times_in(s["result_raw"]))
+            allowed |= _flat(times_in(s["result_raw"])) | _end_times(s["result"])
         results += check_turn(i, spec, t, allowed)
 
     if "end" in scenario:

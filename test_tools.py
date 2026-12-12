@@ -197,3 +197,37 @@ def test_unavailable_slot_error_lists_free_starts_for_this_service():
     s = tools.Session(turn=1, user_text="Anna Lee 512-555-0102")
     r = tools.propose_booking(s, "new_patient_visit", "Carter", start, "Anna Lee", "512-555-0102")
     assert "error" in r and "new_patient_visit" in r["error"] and "Free" in r["error"]
+
+
+def test_clinic_phone_is_not_patient_phone(monkeypatch):
+    """sim-holiday_hours: пациент назвал дежурную линию клиники своим номером, звонок ушёл туда."""
+    monkeypatch.setattr(tools, "CLINIC_PHONES", {"5125550199", "5125550142"})
+    s = tools.Session(turn=1, user_text="call me back at 512-555-0199")
+    with pytest.raises(ValueError, match="clinic's own number"):
+        tools.request_callback(s, "512-555-0199", "Christmas Eve hours", "Ben Moss")
+
+
+def test_back_to_back_proposals_must_not_overlap():
+    """sim-two_people: 13:00 и 13:30 по 60 минут у одного гигиениста."""
+    d = date.today() + timedelta(days=2)
+    while d.weekday() not in db.PROVIDER_DAYS["Maria Lopez, RDH"]:
+        d += timedelta(days=1)
+    s = tools.Session(turn=1, user_text="512-555-0219")
+    a = tools.propose_booking(s, "cleaning", "Lopez", f"{d} 13:00", "Jen Ortiz", "512-555-0219")
+    assert a["status"] == "awaiting_patient_confirmation"
+    with pytest.raises(ValueError, match="next start is 14:00"):
+        tools.propose_booking(s, "cleaning", "Lopez", f"{d} 13:30", "Luis Ortiz", "512-555-0219")
+    b = tools.propose_booking(s, "cleaning", "Lopez", f"{d} 14:00", "Luis Ortiz", "512-555-0219")
+    assert b["status"] == "awaiting_patient_confirmation"
+
+
+def test_same_patient_changing_mind_replaces_own_proposal():
+    """changes_mind: тот же пациент переиграл время — прежнее предложение снимается, а не мешает."""
+    d = date.today() + timedelta(days=2)
+    while d.weekday() not in db.PROVIDER_DAYS["Maria Lopez, RDH"]:
+        d += timedelta(days=1)
+    s = tools.Session(turn=1, user_text="512-555-0214")
+    a = tools.propose_booking(s, "cleaning", "Lopez", f"{d} 13:00", "Chris Hall", "512-555-0214")
+    b = tools.propose_booking(s, "cleaning", "Lopez", f"{d} 13:30", "Chris Hall", "512-555-0214")
+    assert b["status"] == "awaiting_patient_confirmation"
+    assert a["action_id"] not in s.pending and b["action_id"] in s.pending

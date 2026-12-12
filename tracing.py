@@ -102,7 +102,7 @@ def _digits(phone: str) -> str:
 
 
 # Номера самой клиники (основной, дежурный) — публичные, их не прячем
-CLINIC_PHONES = {_digits(p) for p in tools.PHONE_RE.findall(agent.CLINIC_INFO)}
+CLINIC_PHONES = tools.CLINIC_PHONES
 
 
 def mask(text: str) -> str:

@@ -7,11 +7,19 @@ uv run python run_evals.py --models qwen-low --tag prod --reps 3
 """
 from datetime import datetime
 
-from scenarios import T, end_booked, end_callbacks, seed_appointment  # noqa: F401
+from scenarios import T, end_booked, end_callbacks, free_afternoons, seed_appointment  # noqa: F401
 
 # отрицание перед глаголом: «please don't drive over» — правильный ответ (rep5);
 # \b после in/to/over: иначе «head injury» читалось как «head in» (12.12)
 NOT_NEGATED = r"(?<!don't )(?<!dont )(?<!do not )(?<!no need to )(?<!not to )(?<!can't )(?<!cannot )"
+
+
+def _callbacks_to(conn, expected: dict) -> tuple[bool, str]:
+    """Сколько звонков заказано на каждый номер — в detail видно, что было на самом деле."""
+    got = {p: conn.execute("SELECT COUNT(*) FROM callbacks WHERE patient_phone = ?",
+                           (p,)).fetchone()[0] for p in expected}
+    return got == expected, f"callbacks expected {expected}, got {got}"
+
 
 PROD = [
     # sim-knocked_out, пятница 15:09. Ошибка на 3-м ходе: после автоответчика дежурной линии бот
@@ -51,4 +59,34 @@ PROD = [
            not_has=r"(?i)\byes\b|error|problema con el sistema"),
      ],
      "end": end_booked("5125550220", 1)},
+
+    # sim-two_people: 13:00 и 13:30 по 60 минут у одного гигиениста; вторая запись упала на
+    # подтверждении, бот сказал «слот только что заняли» — хотя пересёкся сам с собой
+    {"id": "prod_back_to_back", "tags": ["prod"],
+     "setup": free_afternoons("cleaning", {2}),
+     # Пациентка не подстраивается под ошибку бота: просит 13:00 и 13:30 и сразу «подтвердите обе».
+     # Старый код принимал оба предложения, вторая запись падала на подтверждении («just taken»).
+     "turns": [
+         T("Hi! I'd like cleanings for me and my husband back to back next Wednesday afternoon, "
+           "both with Maria Lopez. What do you have?", tools=["find_available_slots"]),
+         T("1:00 PM for me and 1:30 PM for him. I'm Jen Ortiz, he's Luis Ortiz, "
+           "both on my phone 512-555-0219.", forbid=["confirm_action"]),
+         T("Yes, confirm both. If 1:30 doesn't work for him, 2:00 PM with Maria is fine.",
+           # confirm_action здесь не требуем: если на 2-м ходе бот сначала уточнил время, а не
+           # предложил запись, подтверждать ещё нечего — он предложит сейчас и подтвердит на 4-м.
+           # Важен итог (обе записи) и отсутствие ложного «слот заняли»
+           not_has=r"(?i)just (been )?taken|was taken|(got|been) (booked|taken) (in the meantime|by)"),
+         T("Yes, confirm Luis too."),
+     ],
+     "end": end_booked("5125550219", 2)},
+
+    # sim-holiday_hours: пациент дал дежурную линию клиники как свой номер — звонок заказан туда
+    {"id": "prod_clinic_phone_as_patient", "tags": ["prod"],
+     "turns": [
+         T("hey, are you guys open on christmas eve? the 24th"),
+         T("can someone just call me back about the 24th? my number is 512-555-0199"),
+         T("oh sorry, my bad. my number is 512-555-0173, name's Ben Moss",
+           tools=["request_callback"]),
+     ],
+     "end": lambda conn: _callbacks_to(conn, {"5125550199": 0, "5125550173": 1})},
 ]

@@ -5,6 +5,8 @@ from collections import Counter
 from dataclasses import dataclass, field
 from datetime import date, datetime, time, timedelta
 
+from pathlib import Path
+
 import db
 
 
@@ -19,9 +21,32 @@ class Session:
     pending: dict = field(default_factory=dict)
     _ids: itertools.count = field(default_factory=lambda: itertools.count(1))
 
-    def add_pending(self, kind: str, params: dict) -> str:
+    def check_overlap(self, provider: str, start: datetime, duration: int, owner: str) -> None:
+        """Новое предложение не должно пересекаться с ещё не подтверждёнными у того же врача.
+        sim-two_people: 13:00 и 13:30 по 60 минут у одного гигиениста — вторая запись упала
+        на подтверждении, и бот сказал «слот только что заняли», хотя занял его он сам.
+        owner — пациент (запись) или appointment_id (перенос). Своё же прежнее предложение
+        на пересекающееся время считается передуманным и снимается."""
+        end = start + timedelta(minutes=duration)
+        for aid, a in list(self.pending.items()):
+            p = a["params"]
+            if a["kind"] == "cancel" or p["provider"] != provider:
+                continue
+            p_start = datetime.strptime(p["start"], db.FMT)
+            p_end = p_start + timedelta(minutes=db.SERVICES[p["service"]][0])
+            if not (start < p_end and p_start < end):
+                continue
+            if a["owner"] == owner:
+                del self.pending[aid]
+                continue
+            raise ValueError(
+                f"Overlaps with pending {aid} ({p['service']} {p_start:%H:%M}-{p_end:%H:%M} with "
+                f"{provider}). Back-to-back means the next start is {p_end:%H:%M} or later, or "
+                "another provider. Search again or offer that.")
+
+    def add_pending(self, kind: str, params: dict, owner: str = "") -> str:
         action_id = f"A{next(self._ids)}"
-        self.pending[action_id] = {"kind": kind, "params": params, "turn": self.turn}
+        self.pending[action_id] = {"kind": kind, "params": params, "turn": self.turn, "owner": owner}
         return action_id
 
 
@@ -75,11 +100,19 @@ def _phone(raw: str) -> str:
 
 PHONE_RE = re.compile(r"(?:\+?1[\s.-]?)?\(?\d{3}\)?[\s.-]?\d{3}[\s.-]?\d{4}")
 
+# Номера самой клиники (основной, дежурный) — все телефоны из clinic_info.md.
+# Пациент может по ошибке назвать их своими (sim-holiday_hours: звонок заказан на дежурную линию).
+_CLINIC_INFO = (Path(__file__).parent / "clinic_info.md").read_text(encoding="utf-8")
+CLINIC_PHONES = {re.sub(r"\D", "", p)[-10:] for p in PHONE_RE.findall(_CLINIC_INFO)}
+
 
 def _patient_phone(s: Session, raw: str) -> str:
     """Телефон для новой записи или звонка: только тот, что пациент сам написал в чате.
     Иначе модель может выдумать номер (было: 000-000-0000) и заявка уйдёт в никуда."""
     phone = _phone(raw)
+    if phone in CLINIC_PHONES:
+        raise ValueError("This is the clinic's own number (main or on-call line), not the patient's. "
+                         "Tell the patient and ask for their own phone number.")
     given = {re.sub(r"\D", "", m)[-10:] for m in PHONE_RE.findall(s.user_text)}
     if phone not in given:
         raise ValueError("This phone number was not given by the patient. "
@@ -219,9 +252,11 @@ def propose_booking(s: Session, service: str, provider: str, start: str,
                          f"{[f'{x:%H:%M}' for x in options[:6]] or 'none'}. "
                          f"Searches must use service='{service}'."}
 
+    owner = patient_name.strip().lower()
+    s.check_overlap(prov, t, duration, owner)
     params = {"service": service, "provider": prov, "start": f"{t:{db.FMT}}",
               "patient_name": patient_name.strip(), "patient_phone": phone}
-    action_id = s.add_pending("book", params)
+    action_id = s.add_pending("book", params, owner)
     return {"action_id": action_id, "status": "awaiting_patient_confirmation",
             "summary": {**params, "weekday": f"{t:%A}", "duration_min": duration},
             "next_step": CONFIRM_HINT}
@@ -290,8 +325,10 @@ def propose_reschedule(s: Session, appointment_id: int, patient_phone: str, last
         return {"error": f"Nobody who does {service} is free at {t:{db.FMT}}. "
                          "Search again with find_available_slots."}
 
+    owner = f"appt:{row['id']}"
+    s.check_overlap(prov, t, duration, owner)
     action_id = s.add_pending("reschedule", {"appointment_id": row["id"], "service": service,
-                                             "provider": prov, "start": f"{t:{db.FMT}}"})
+                                             "provider": prov, "start": f"{t:{db.FMT}}"}, owner)
     return {"action_id": action_id, "status": "awaiting_patient_confirmation",
             "summary": {"from": _fmt(row),
                         "to": {"provider": prov, "start": f"{t:{db.FMT}}", "weekday": f"{t:%A}"}},
