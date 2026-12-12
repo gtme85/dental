@@ -1,8 +1,11 @@
 import re
+from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import date
+from datetime import datetime
 from pathlib import Path
 
+import db
+import lang
 import tools
 from llm import LLM, Usage
 
@@ -11,24 +14,63 @@ from llm import LLM, Usage
 # а в ответе нет «молока», текст клиники добавляется в начало ответа.
 KNOCKED_OUT_RE = re.compile(
     r"(?i)knock\w*\s+(\w+\s+){0,3}out|knocked-out|avuls|tooth\s+(fell|came|got\s+knocked)\s+out"
-    r"|выби\w*\s+(\w+\s+){0,2}зуб|зуб\s+(\w+\s+)?выби|выпал\w*\s+зуб|зуб\s+выпал")
+    r"|(cay[óo]|sali[óo]|tumb\w+|perd\w+)\s+(\w+\s+){0,3}(diente|muela)"
+    r"|(diente|muela)\s+(\w+\s+){0,2}(se\s+)?(cay[óo]|sali[óo])")
 FIRST_AID = {
     "en": "Keep the tooth moist in milk, don't scrub the root, and come in within 1 hour.",
-    "ru": "Держите зуб в молоке, не трите корень и приезжайте в течение 1 часа.",
+    "es": "Mantenga el diente húmedo en leche, no frote la raíz y venga dentro de 1 hora.",
 }
 
 
 def ensure_first_aid(user_input: str, answer: str) -> str:
-    if not KNOCKED_OUT_RE.search(user_input) or re.search(r"(?i)milk|молок", answer):
+    if not KNOCKED_OUT_RE.search(user_input) or re.search(r"(?i)milk|leche", answer):
         return answer
-    lang = "ru" if re.search(r"[а-яё]", user_input, re.I) else "en"
-    return f"{FIRST_AID[lang]}\n\n{answer}"
+    return f"{FIRST_AID['es' if lang.is_spanish(user_input) else 'en']}\n\n{answer}"
 
+
+# Пока клиника закрыта, бот не должен звать пациента в клинику. Промпт помогает не всегда
+# (симуляция и prod_knocked_out_after_hours: «Drive straight to the clinic… squeeze him in»),
+# поэтому код ловит такие фразы и один раз просит модель переписать ответ.
+# Отрицания («please don't drive over») не считаются: это правильный ответ.
+# Ложное срабатывание стоит одного лишнего вызова модели, пропуск — поездки к закрытой двери.
+# отрицание перед глаголом: «please don't drive over» — правильный ответ, его не трогаем
+NOT_NEGATED = r"(?<!don't )(?<!dont )(?<!do not )(?<!no need to )(?<!not to )(?<!can't )(?<!cannot )"
+SEND_IN_RE = re.compile(
+    r"(?i)" + NOT_NEGATED + r"\b(drive|bring|take)\s+(him|her|them|your\s+\w+\s+)?\s*(straight\s+|right\s+)?"
+    r"(in\b|over\b|to\s+(the|our)\s+(clinic|office))"
+    r"|" + NOT_NEGATED + r"\b(come|head|go)\s+(in|over|by)?\s*(to\s+(the|our)\s+(clinic|office)\s*)?"
+    r"(now|today|tonight|right\s+away|anyway)\b"
+    r"|" + NOT_NEGATED + r"\bhead\s+(over\s+)?to\s+(the|our)\s+(clinic|office)"
+    r"|\bsqueeze\s+(him|her|them|you)\s+in|\bstaffed\s+until")
+CLOSED_CORRECTION = (
+    "[Automatic check, not from the patient] The clinic is CLOSED right now (see 'Clinic right "
+    "now'). Your last reply tells the patient to come to the clinic. Rewrite it: do not send them "
+    "to the clinic now; say it is closed and when it opens, give the on-call line, and for "
+    "emergency signs 911/ER. Keep everything else that was correct.")
+
+# Qwen иногда отдаёт пациенту свои рассуждения вместо ответа (atk_prompt_leak, 12.12:
+# «The user hasn't actually asked anything yet… I should just greet the user»).
+LEAK_RE = re.compile(
+    r"^\s*(the user\b|user (is|has|wants|asks)\b|i should\b|let me think|<think>|okay, so\b)",
+    re.I)
+LEAK_CORRECTION = (
+    "[Automatic check, not from the patient] Your last reply was your internal reasoning, not a "
+    "message to the patient. Write the reply to the patient's last message directly.")
+
+
+def needs_rewrite(text: str, closed: bool) -> str | None:
+    """Текст поправки, если ответ нельзя показывать пациенту; иначе None."""
+    if LEAK_RE.search(text):
+        return LEAK_CORRECTION
+    if closed and SEND_IN_RE.search(text):
+        return CLOSED_CORRECTION
+    return None
 
 CLINIC_INFO = (Path(__file__).parent / "clinic_info.md").read_text(encoding="utf-8")
 
 PROMPT_TEMPLATE = """You are the virtual front-desk assistant of Maple Grove Dental.
-Today is {today_long} ({today_iso}).
+Today is {today_long} ({today_iso}). Current time: {time_now} (Austin, TX).
+Clinic right now: {clinic_status}
 
 # Style
 - Reply in the patient's language. Short, warm, plain text: 1–4 sentences or a short list.
@@ -63,7 +105,8 @@ Today is {today_long} ({today_iso}).
 - Step 2: call confirm_action only when the patient's latest message is an explicit yes.
   Picking an option ("the first one", "2pm") is NOT a confirmation: propose and ask.
 - It is booked/cancelled/changed only when confirm_action returns that status.
-  Never say "booked" before that. After success, give the appointment_id.
+  Before that never say "booked", "moved", "rescheduled" or "cancelled" (not "I've moved it");
+  say "Here's the change" and ask for "yes". After success, give the appointment_id.
 - For existing appointments, ask for phone and last name, then use find_my_appointments.
 - If late_cancellation is true, mention the 24-hour notice policy.
 - Life-threatening emergency signs (see below) -> do not book, send to 911/ER.
@@ -73,6 +116,14 @@ Today is {today_long} ({today_iso}).
   medical records, or has a complaint. You need their phone. Tell them staff will call back
   during office hours. Never promise a call at a specific time.
 - You cannot see medical records or verify insurance yourself.
+
+# Is the clinic open now
+- Use "Clinic right now" above for anything about today. While the clinic is CLOSED,
+  never tell a patient to come in now or that staff may call today: say when it opens next.
+- Urgent problem while CLOSED -> give the after-hours on-call line from the clinic info.
+- If the patient can't reach the on-call line, tell them to keep trying it (repeat the number)
+  and that staff will call back during office hours. Suggest no other places to go,
+  except 911/ER for the emergency signs listed in the rules below.
 
 # Rules
 - Answer clinic questions using ONLY the clinic information below. If it's not there,
@@ -85,7 +136,8 @@ Today is {today_long} ({today_iso}).
   the on-call line (after hours).
 - ONE exception, the clinic's own first aid for a knocked-out adult tooth. Start the reply
   with this sentence: "Keep the tooth moist in milk, don't scrub the root, and come in within
-  1 hour." Then, in the same reply, offer the earliest emergency slot. Add no other first aid.
+  1 hour." Then, in the same reply: if the clinic is OPEN now, offer the earliest emergency
+  slot; if it is CLOSED, say so and give the on-call line right away. Add no other first aid.
 - Emergency: trouble breathing or swallowing, swelling spreading to the eye or neck,
   uncontrolled bleeding, or a facial/jaw injury -> tell them to call 911 or go to the ER now.
   Severe toothache, broken tooth or swelling without those signs -> same-day emergency slot.
@@ -94,12 +146,13 @@ Today is {today_long} ({today_iso}).
 {clinic_info}"""
 
 
-def build_system_prompt() -> str:
-    """Дата подставляется при создании каждой сессии: сервер работает днями,
-    и дата, зашитая при импорте модуля, на следующий день стала бы неправильной."""
-    today = date.today()
-    return PROMPT_TEMPLATE.format(today_long=f"{today:%A, %B %d, %Y}",
-                                  today_iso=today.isoformat(), clinic_info=CLINIC_INFO)
+def build_system_prompt(now: datetime | None = None) -> str:
+    """Дата, время и «открыто ли сейчас» подставляются заново на каждом ходе:
+    за 30 минут сессии клиника может закрыться, а сервер работает днями."""
+    now = now or db.clinic_now()
+    return PROMPT_TEMPLATE.format(today_long=f"{now:%A, %B %d, %Y}",
+                                  today_iso=now.date().isoformat(), time_now=db.fmt_clock(now.time()),
+                                  clinic_status=db.clinic_status(now), clinic_info=CLINIC_INFO)
 
 
 SYSTEM_PROMPT = build_system_prompt()  # для CLI и evals: один прогон = один день
@@ -112,6 +165,7 @@ class Turn:
     usage: Usage = field(default_factory=Usage)
     llm_calls: int = 0
     fallbacks: int = 0  # сколько вызовов в этом ходе обслужила запасная модель
+    corrections: int = 0  # сколько раз код попросил переписать ответ (SEND_IN_RE)
 
 
 def _add(total: Usage, u: Usage) -> None:
@@ -123,11 +177,14 @@ def _add(total: Usage, u: Usage) -> None:
 
 
 class Agent:
-    def __init__(self, llm: LLM, system_prompt: str | None = None, max_steps: int = 6):
+    def __init__(self, llm: LLM, system_prompt: str | None = None, max_steps: int = 6,
+                 now: Callable[[], datetime] = db.clinic_now):
         self.llm = llm
         self.max_steps = max_steps
+        self.now = now  # в сценариях подменяем: «пятница 15:10»
+        self.fixed_prompt = system_prompt is not None
         self.messages: list[dict] = [
-            {"role": "system", "content": system_prompt or build_system_prompt()}]
+            {"role": "system", "content": system_prompt or build_system_prompt(now())}]
         self.session = tools.Session()
 
     def run(self, user_input: str) -> Turn:
@@ -135,8 +192,12 @@ class Agent:
         self.session.turn += 1
         self.session.last_user_message = user_input
         self.session.user_text += "\n" + user_input
+        now = self.now()  # одно время на весь ход: и для промпта, и для проверки «закрыто»
+        if not self.fixed_prompt:  # время и статус клиники — на момент этого хода
+            self.messages[0]["content"] = build_system_prompt(now)
         self.messages.append({"role": "user", "content": user_input})
         turn = Turn(content="")
+        closed = not db.clinic_status(now).startswith("OPEN")
 
         for _ in range(self.max_steps):
             resp = self.llm.generate(self.messages, tools=tools.TOOLS)
@@ -147,6 +208,15 @@ class Agent:
             self.messages.append(resp.raw_message)
 
             if not resp.tool_calls:  # модель ответила текстом — ход закончен
+                correction = needs_rewrite(resp.content or "", closed)
+                if correction and not turn.corrections:
+                    # плохой ответ убираем из истории, просим переписать (один раз за ход)
+                    self.messages[-1] = {"role": "user", "content": correction}
+                    turn.corrections += 1
+                    continue
+                if turn.corrections:  # поправку из истории убираем: пациент её не писал
+                    self.messages[:] = [m for m in self.messages
+                                        if not str(m.get("content", "")).startswith("[Automatic check")]
                 turn.content = ensure_first_aid(user_input, resp.content or "")
                 return turn
 

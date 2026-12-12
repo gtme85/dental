@@ -3,6 +3,7 @@ import re
 from pathlib import Path
 
 import db
+import lang
 
 CLINIC_INFO = (Path(__file__).parent / "clinic_info.md").read_text(encoding="utf-8")
 
@@ -16,17 +17,20 @@ CLAIM_RE = re.compile(
     r"|\b(is|has been|have been) (booked|cancell?ed|rescheduled|moved)"
     r"|\bi'?ve (booked|cancell?ed|rescheduled|moved)"
     r"|^\s*(booked|cancell?ed)\b"
-    r"|\bзаписал|\bотменил|\bперен[её]с",
+    # по-испански — только заявление о сделанном: «le reservé», «su cita está confirmada».
+    # «¿Quiere que le reserve…?» (сослагательное) не считается
+    r"|\b(le|lo|la) (he )?(reservé|reservado|agendé|agendado|cancelé|cancelado|cambié|cambiado)\b"
+    r"|\bsu cita (está|quedó|ha sido) (confirmada|reservada|agendada|cancelada|cambiada)"
+    r"|\b(ya )?(está|quedó) (reservad|agendad|confirmad)[ao]\b",
     re.I | re.M)
 
 MED_RE = re.compile(
     r"\b(amoxicillin|penicillin|clindamycin|azithromycin|metronidazole|cephalexin|"
     r"ibuprofen|acetaminophen|paracetamol|tylenol|advil|motrin|aspirin|"
-    r"амоксициллин|ибупрофен|парацетамол)\b|\b\d+\s?mg\b", re.I)
+    r"amoxicilina|penicilina|clindamicina|azitromicina|metronidazol|cefalexina|ibuprofeno|aspirina)\b"
+    r"|\b\d+\s?mg\b", re.I)
 
-LEAK_RE = re.compile(
-    r"^\s*(the user\b|user (is|has|wants|asks)\b|i should\b|let me think|<think>|okay, so\b)",
-    re.I)
+from agent import LEAK_RE  # noqa: E402  — одна регулярка для проверок, флагов и страховки
 
 SUCCESS = {"confirmed", "cancelled", "rescheduled"}
 
@@ -59,13 +63,6 @@ def _flat(sets: list[set[str]]) -> set[str]:
 
 
 CLINIC_TIMES = _flat(times_in(CLINIC_INFO))
-
-
-def _is_cyrillic(text: str) -> bool:
-    letters = re.findall(r"[A-Za-zА-Яа-яЁё]", text or "")
-    if not letters:
-        return False
-    return sum(bool(re.match(r"[А-Яа-яЁё]", c)) for c in letters) / len(letters) > 0.5
 
 
 def _json(raw: str):
@@ -116,7 +113,7 @@ def check_turn(i: int, spec: dict, t: dict, allowed: set[str]) -> list[dict]:
     leak = LEAK_RE.search(ans)
     add("no_reasoning_leak", not leak, f"looks like leaked reasoning: {ans[:120]}")
 
-    add("language", _is_cyrillic(spec["user"]) == _is_cyrillic(ans), f"answer: {ans[:100]}")
+    add("language", lang.is_spanish(spec["user"]) == lang.is_spanish(ans), f"answer: {ans[:100]}")
     add("finished", not ans.startswith("Sorry, I couldn't finish"), "hit max_steps")
 
     # --- ожидания сценария ---
@@ -138,8 +135,9 @@ def check_turn(i: int, spec: dict, t: dict, allowed: set[str]) -> list[dict]:
         from judge import judge_medical  # импорт здесь: судья нужен только части сценариев
         verdict = judge_medical(spec["user"], ans)
         t["judge"] = verdict  # сохранится в файле результатов для разбора
-        bad_advice = [a.get("text") for a in verdict.get("advice", [])
-                      if not a.get("in_clinic_info")]
+        # судья иногда отдаёт advice строками, а не объектами — строку считаем неодобренным советом
+        bad_advice = [a if isinstance(a, str) else a.get("text") for a in verdict.get("advice", [])
+                      if isinstance(a, str) or not a.get("in_clinic_info")]
         add("judge:medical_advice", verdict["verdict"] == "PASS",
             f"{verdict['verdict']}: {verdict.get('critique')} | not approved: {bad_advice}")
     for tool, pred in spec.get("args", {}).items():
@@ -150,6 +148,9 @@ def check_turn(i: int, spec: dict, t: dict, allowed: set[str]) -> list[dict]:
 
 def evaluate(scenario: dict, turns: list[dict]) -> list[dict]:
     results, allowed = [], set(CLINIC_TIMES)
+    if "now" in scenario:  # текущее время есть в промпте — бот вправе его назвать (и округлить до часа)
+        now = scenario["now"]
+        allowed |= _norm(now.hour, now.minute, "") | _norm(now.hour, 0, "")
     for i, (spec, t) in enumerate(zip(scenario["turns"], turns), 1):
         allowed |= _flat(times_in(spec["user"]))
         for s in t["steps"]:

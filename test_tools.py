@@ -1,4 +1,4 @@
-from datetime import date, timedelta
+from datetime import date, datetime, time, timedelta
 
 import pytest
 
@@ -156,3 +156,44 @@ def test_init_db_upgrades_old_schema(tmp_path, monkeypatch):
     assert n == 1  # расписание не пересоздано поверх существующих записей
     result = tools.find_my_appointments(tools.Session(), "512-555-0101", "Smith")
     assert "no such table" not in str(result)  # раньше здесь было OperationalError
+
+
+def test_reschedule_picks_free_provider_when_not_given():
+    """Регрессия book_then_reschedule: запись у Maria Lopez (по четвергам не работает),
+    пациент выбрал «Thursday 1:00 PM with Kevin Brooks», модель не передала врача."""
+    d = date.today() + timedelta(days=2)
+    while d.weekday() != 0:  # понедельник: Maria работает
+        d += timedelta(days=1)
+    thu = d + timedelta(days=3)
+    conn = db.connect()
+    appt = db.insert_appointment(conn, "Maria Lopez, RDH", "cleaning",
+                                 datetime.combine(d, time(9)), 60, "John Smith", "5125550101")
+    conn.close()
+    s = tools.Session(turn=1)
+    r = tools.propose_reschedule(s, appt, "512-555-0101", "Smith", f"{thu} 13:00")
+    assert r.get("status") == "awaiting_patient_confirmation", r
+    assert r["summary"]["to"]["provider"] == "Kevin Brooks, RDH"
+
+
+def test_spanish_confirmation_accepted():
+    # sim-spanish: «Sí, confirmo» не проходил барьер, запись сорвалась
+    for msg in ["Sí, confirmo.", "Sí, por favor reserve la cita.", "si, por favor", "Claro, adelante",
+                "De acuerdo", "Yes, confirm"]:
+        assert tools.AFFIRM_RE.search(msg), msg
+
+
+def test_spanish_choice_is_not_confirmation():
+    for msg in ["Si tienen martes a las 3, mejor", "El primero", "El martes a las 3:00 con Maria"]:
+        assert not tools.AFFIRM_RE.search(msg), msg
+
+
+def test_unavailable_slot_error_lists_free_starts_for_this_service():
+    """confirm_in_advance: искал exam (30 мин), предлагал new_patient_visit (90 мин) — 6 шагов впустую."""
+    start = carter_slot()
+    conn = db.connect()
+    d = datetime.strptime(start, db.FMT)
+    db.insert_appointment(conn, "Dr. Emily Carter", "exam", d + timedelta(minutes=60), 30, "X Y", "5125550199")
+    conn.close()
+    s = tools.Session(turn=1, user_text="Anna Lee 512-555-0102")
+    r = tools.propose_booking(s, "new_patient_visit", "Carter", start, "Anna Lee", "512-555-0102")
+    assert "error" in r and "new_patient_visit" in r["error"] and "Free" in r["error"]

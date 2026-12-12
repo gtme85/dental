@@ -3,9 +3,24 @@ import random
 import sqlite3
 from datetime import date, datetime, time, timedelta
 from pathlib import Path
+from zoneinfo import ZoneInfo
 
 # В Docker база лежит в томе (DB_PATH=/app/data/clinic.db), чтобы переживать пересборку образа
 DB_PATH = Path(os.getenv("DB_PATH") or Path(__file__).parent / "clinic.db")
+# Часовой пояс клиники. Время берём в нём явно, а не из настроек компьютера: на ПК разработчика
+# (не в Остине) бот иначе получал местное время под подписью «Austin, TX» — «it's 10:10 PM».
+CLINIC_TZ = ZoneInfo(os.getenv("CLINIC_TZ", "America/Chicago"))
+
+
+def clinic_now() -> datetime:
+    """Текущее время клиники без tzinfo — как и все времена в БД ('YYYY-MM-DD HH:MM')."""
+    return datetime.now(CLINIC_TZ).replace(tzinfo=None, second=0, microsecond=0)
+
+
+def clinic_today() -> date:
+    return clinic_now().date()
+
+
 SLOT_MIN = 30
 FMT = "%Y-%m-%d %H:%M"
 
@@ -52,6 +67,24 @@ def clinic_hours(d: date) -> tuple[time, time] | None:
     return None
 
 
+def fmt_clock(t: time) -> str:
+    return f"{t:%I:%M %p}".lstrip("0")  # 08:00 AM -> 8:00 AM
+
+
+def clinic_status(now: datetime) -> str:
+    """Открыта ли клиника прямо сейчас — считает код, а не модель."""
+    hours = clinic_hours(now.date())
+    if hours and hours[0] <= now.time() < hours[1]:
+        return f"OPEN now, until {fmt_clock(hours[1])} today."
+    for i in range(0, 15):
+        d = now.date() + timedelta(days=i)
+        h = clinic_hours(d)
+        if h and (i > 0 or now.time() < h[0]):
+            when = "today" if i == 0 else f"{d:%A, %B} {d.day}"
+            return f"CLOSED now. Next opening: {when} at {fmt_clock(h[0])}."
+    return "CLOSED now."
+
+
 def connect() -> sqlite3.Connection:
     # isolation_level=None: транзакции открываем явно (BEGIN IMMEDIATE) там, где пишем
     conn = sqlite3.connect(DB_PATH, isolation_level=None)
@@ -90,7 +123,7 @@ def init_db(days_ahead: int = 30, seed: int = 42) -> None:
         )""")
     if conn.execute("SELECT COUNT(*) FROM appointments").fetchone()[0] == 0:
         rnd = random.Random(seed)
-        today = date.today()
+        today = clinic_today()
         conn.execute("BEGIN")
         for i in range(days_ahead):
             d = today + timedelta(days=i)
@@ -132,7 +165,7 @@ def free_slots(conn, provider: str, d: date, duration: int,
 
     dur = timedelta(minutes=duration)
     t, day_end = datetime.combine(d, hours[0]), datetime.combine(d, hours[1])
-    now = datetime.now()
+    now = clinic_now()
     result = []
     while t + dur <= day_end:
         overlaps = any(t < b_end and t + dur > b_start for b_start, b_end in busy)
@@ -164,7 +197,7 @@ def upcoming_for_phone(conn, phone: str) -> list:
     return conn.execute(
         "SELECT * FROM appointments WHERE patient_phone = ? AND status = 'booked'"
         " AND start >= ? ORDER BY start",
-        (phone, f"{datetime.now():{FMT}}")).fetchall()
+        (phone, f"{clinic_now():{FMT}}")).fetchall()
 
 
 def set_status(conn, appointment_id: int, status: str) -> None:

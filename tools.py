@@ -32,7 +32,10 @@ CONFIRM_HINT = ("Show this summary to the patient and ask them to confirm. "
 AFFIRM_RE = re.compile(
     r"\b(yes|yeah|yep|yup|confirm(ed)?|ok(ay)?|sure|go ahead|do it|book it|"
     r"sounds good|correct|that'?s right)\b"
-    r"|\b(да|подтверждаю|давай|хорошо|ок|верно)\b",
+    # испанский: «sí» с ударением — где угодно; «si» без ударения — только в начале короткого
+    # ответа («si, por favor»), иначе «Si tienen martes…» (= «если») сошло бы за согласие
+    r"|\bsí\b|^\s*si\s*([,.!]|$)|\b(confirmo|claro|de acuerdo|adelante|correcto|está bien|"
+    r"resérvel[ao]|agéndel[ao])\b",
     re.I)
 
 
@@ -89,7 +92,7 @@ def _start(raw: str) -> datetime:
         t = datetime.strptime(raw, db.FMT)
     except ValueError:
         raise ValueError("Start must be 'YYYY-MM-DD HH:MM'")
-    if t <= datetime.now():
+    if t <= db.clinic_now():
         raise ValueError("Start time is in the past")
     return t
 
@@ -146,7 +149,7 @@ def find_available_slots(s: Session, service: str, date_from: str, date_to: str 
                              f"Providers for this service: {allowed}"}
         allowed = matched
 
-    today = date.today()
+    today = db.clinic_today()
     d0 = max(date.fromisoformat(date_from), today)
     d1 = date.fromisoformat(date_to) if date_to else d0 + timedelta(days=6)
     d1 = min(d1, d0 + timedelta(days=30))
@@ -205,10 +208,16 @@ def propose_booking(s: Session, service: str, provider: str, start: str,
     conn = db.connect()
     try:
         free = db.is_slot_free(conn, prov, t, duration)
+        options = [] if free else db.free_slots(conn, prov, t.date(), duration)
     finally:
         conn.close()
     if not free:
-        return {"error": "This slot is not available. Search again with find_available_slots."}
+        # Сразу даём свободные старты именно этой услуги: модель часто ищет «exam» (30 мин),
+        # а предлагает «new_patient_visit» (90 мин) — и крутится до max_steps (confirm_in_advance)
+        return {"error": f"{prov} has no free {duration}-minute {service} slot at "
+                         f"{t:%Y-%m-%d %H:%M}. Free {service} starts that day: "
+                         f"{[f'{x:%H:%M}' for x in options[:6]] or 'none'}. "
+                         f"Searches must use service='{service}'."}
 
     params = {"service": service, "provider": prov, "start": f"{t:{db.FMT}}",
               "patient_name": patient_name.strip(), "patient_phone": phone}
@@ -241,7 +250,7 @@ def propose_cancellation(s: Session, appointment_id: int, patient_phone: str, la
     finally:
         conn.close()
     start = datetime.strptime(row["start"], db.FMT)
-    late = start - datetime.now() < timedelta(hours=24)
+    late = start - db.clinic_now() < timedelta(hours=24)
     action_id = s.add_pending("cancel", {"appointment_id": row["id"]})
     return {"action_id": action_id, "status": "awaiting_patient_confirmation",
             "summary": _fmt(row), "late_cancellation": late,
@@ -256,14 +265,30 @@ def propose_reschedule(s: Session, appointment_id: int, patient_phone: str, last
     try:
         row = _verified(s, conn, appointment_id, phone, last_name)
         service = row["service"]
-        prov = _provider(service, new_provider) if new_provider else row["provider"]
         t = _start(new_start)
-        duration = db.SERVICES[service][0]
-        free = db.is_slot_free(conn, prov, t, duration, exclude_id=row["id"])
+        duration, providers = db.SERVICES[service]
+        if new_provider:
+            prov = _provider(service, new_provider)
+            free = db.is_slot_free(conn, prov, t, duration, exclude_id=row["id"])
+        else:
+            # модель часто не передаёт врача: пациент выбрал «Thursday 1:00 PM with Kevin Brooks»,
+            # а текущий гигиенист по четвергам не работает. Тогда берём того, кто свободен в это
+            # время, если он один; пациент всё равно увидит врача в summary и подтвердит.
+            prov = row["provider"]
+            free = db.is_slot_free(conn, prov, t, duration, exclude_id=row["id"])
+            if not free:
+                others = [p for p in providers if p != prov
+                          and db.is_slot_free(conn, p, t, duration, exclude_id=row["id"])]
+                if len(others) > 1:
+                    return {"error": f"{prov} is not free then; free at that time: {others}. "
+                                     "Call again with new_provider set to the one the patient chose."}
+                if others:
+                    prov, free = others[0], True
     finally:
         conn.close()
     if not free:
-        return {"error": "The new slot is not available. Search again with find_available_slots."}
+        return {"error": f"Nobody who does {service} is free at {t:{db.FMT}}. "
+                         "Search again with find_available_slots."}
 
     action_id = s.add_pending("reschedule", {"appointment_id": row["id"], "service": service,
                                              "provider": prov, "start": f"{t:{db.FMT}}"})
@@ -284,7 +309,8 @@ def confirm_action(s: Session, action_id: str) -> dict:
     # Барьер 2: последнее сообщение пациента — явное согласие, а не выбор варианта
     if not AFFIRM_RE.search(s.last_user_message):
         return {"error": "The patient's latest message is not an explicit confirmation. "
-                         "Show the summary and ask them to reply 'yes'."}
+                         "Show the summary and ask them to confirm explicitly, in their language "
+                         "(e.g. 'yes' / 'sí'). It is not a system error."}
 
     kind, p = action["kind"], action["params"]
     conn = db.connect()

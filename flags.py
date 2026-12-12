@@ -11,6 +11,7 @@
 import re
 
 import checks
+import lang
 
 SLOW_SEC = 10
 
@@ -35,7 +36,8 @@ FRUSTRATION_RE = re.compile(
     r"|i (already|just) (said|told)|you'?re not (listening|helping|understanding)"
     r"|(real|actual|live) (person|human)|talk to (a |someone|somebody|human)|speak (to|with) (a |someone)"
     r"|\buseless\b|\bstupid\b|this (is|isn'?t) (ridiculous|working)"
-    r"|не то\b|неправильно|я же (сказал|написал)|живо(й|го) человек|оператор",
+    r"|no es lo que (pedí|dije)|ya (le |te )?(lo )?dije|persona real|hablar con (una persona|alguien|un humano)"
+    r"|no me (está|estás) (ayudando|escuchando)|esto no (sirve|funciona)",
     re.I)
 
 DONE = {"confirmed": "booked", "rescheduled": "rescheduled", "cancelled": "cancelled"}
@@ -84,8 +86,7 @@ def compute(*, user_msg: str, reply: str, steps: list[dict], latency: float, fal
     if checks.LEAK_RE.search(reply):
         flags.append("reasoning_leak")
     # язык сравниваем только у содержательных сообщений: «ok» или имя ничего не говорят
-    if len(re.findall(r"[A-Za-zА-Яа-яЁё]", user_msg)) >= 15 \
-            and checks._is_cyrillic(user_msg) != checks._is_cyrillic(reply):
+    if lang.letters(user_msg) >= 15 and lang.is_spanish(user_msg) != lang.is_spanish(reply):
         flags.append("wrong_language")
     if reply.startswith("Sorry, I couldn't finish"):
         flags.append("max_steps")

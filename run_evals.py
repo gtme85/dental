@@ -35,7 +35,10 @@ def run_one(job: tuple) -> dict:
         scen["setup"]()
 
     model, reasoning = MODELS[model_key]
-    agent = Agent(LLM(model, reasoning=reasoning))
+    # Время прогона фиксируем один раз: из сценария ("now", например пятница 15:10) или текущее
+    # время клиники. Его же получает проверка grounded_times — бот вправе назвать текущее время.
+    now = scen.get("now") or db.clinic_now()
+    agent = Agent(LLM(model, reasoning=reasoning), now=lambda: now)
     turns, error = [], None
     try:
         for spec in scen["turns"]:
@@ -43,7 +46,7 @@ def run_one(job: tuple) -> dict:
     except Exception as e:
         error = f"{type(e).__name__}: {e}"
 
-    results = checks.evaluate(scen, turns) if not error else [
+    results = checks.evaluate({**scen, "now": now}, turns) if not error else [
         {"check": "infra_error", "turn": len(turns) + 1, "ok": False, "detail": error}]
     return {
         "model": model_key, "scenario": scen_id, "rep": rep,

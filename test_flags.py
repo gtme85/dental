@@ -40,8 +40,9 @@ def test_patient_signals():
 
 
 def test_language_only_for_meaningful_messages():
-    assert "wrong_language" not in run("Да, записываю.", user="ok")
-    assert "wrong_language" in run("Sure, here are the slots.", user="Есть ли свободное время во вторник?")
+    assert "wrong_language" not in run("Sí, con gusto.", user="ok")
+    assert "wrong_language" in run("Sure, here are the slots.", user="¿Tienen citas disponibles el martes?")
+    assert "wrong_language" not in run("Sí, el martes hay citas a las 3:00.", user="¿Tienen citas el martes?")
 
 
 def test_technical_flags():
@@ -77,3 +78,10 @@ def test_old_database_is_migrated_and_reflagged(tmp_path, monkeypatch):
     assert tracing.reflag() == 1
     row = sqlite3.connect(path).execute("SELECT flags FROM turns").fetchone()
     assert set(json.loads(row[0])) == {"invented_time", "false_claim"}
+
+
+def test_false_claim_in_spanish():
+    import checks
+    assert checks.CLAIM_RE.search("Listo, su cita está confirmada para el martes.")
+    assert checks.CLAIM_RE.search("Le he reservado el martes a las 3:00.")
+    assert not checks.CLAIM_RE.search("¿Quiere que le reserve el martes a las 3:00?")
