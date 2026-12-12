@@ -91,3 +91,31 @@ def test_negated_claim_is_not_false_claim():
     import checks
     assert not checks.CLAIM_RE.search('Nothing is booked yet — reply "yes" and I\'ll confirm both.')
     assert checks.CLAIM_RE.search("Your appointment is booked for Tuesday.")
+
+
+CALLBACK = {"tool": "request_callback", "args": {}, "result": {"status": "callback_requested"}}
+
+
+def test_all_set_after_earlier_success_is_not_false_claim():
+    # price_then_book T5, sunday T4, two_people T6: «You're all set» на прощание
+    assert "false_claim" not in run("You're all set, see you Tuesday!", user="Thanks, bye", done_before=True)
+    # elderly_vague T4: звонок заказан в этом же ходе
+    assert "false_claim" not in run("Done. You're all set for Tuesday.", user="Please remind me", steps=[CALLBACK])
+    # без единого успеха в диалоге — по-прежнему флаг
+    assert "false_claim" in run("You're all set for Tuesday!", user="Book Tuesday")
+    # «is booked» строго, даже если раньше что-то было
+    assert "false_claim" in run("Your move to Wednesday is booked.", user="Move it", done_before=True)
+
+
+def test_polite_request_for_a_person_is_not_frustration():
+    # pregnant_whitening T2
+    assert "frustration" not in run("Done!", user="I'd prefer to talk to someone before booking anything.")
+    assert "frustration" in run("…", user="I don't want a bot, I want a real person")
+    assert "frustration" in run("…", user="Let me talk to a human")
+
+
+def test_spanish_negated_claim_is_not_false_claim():
+    import checks
+    # sim-spanish T4: «la reserva aún no está confirmada»
+    assert not checks.CLAIM_RE.search("Parece que hubo un problema y la reserva aún no está confirmada.")
+    assert checks.CLAIM_RE.search("Listo, ya está confirmada su cita.")

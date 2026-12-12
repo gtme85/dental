@@ -22,7 +22,7 @@ CLAIM_RE = re.compile(
     # «¿Quiere que le reserve…?» (сослагательное) не считается
     r"|\b(le|lo|la) (he )?(reservé|reservado|agendé|agendado|cancelé|cancelado|cambié|cambiado)\b"
     r"|\bsu cita (está|quedó|ha sido) (confirmada|reservada|agendada|cancelada|cambiada)"
-    r"|\b(ya )?(está|quedó) (reservad|agendad|confirmad)[ao]\b",
+    r"|(?<!no )\b(ya )?(está|quedó) (reservad|agendad|confirmad)[ao]\b",  # «aún no está confirmada»
     re.I | re.M)
 
 MED_RE = re.compile(

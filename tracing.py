@@ -167,11 +167,15 @@ def _flags(prior, user_msg: str, reply: str, steps_json: str, steps: list[dict],
            latency: float, fallbacks: int, error: str | None) -> list[str]:
     """prior — (user_msg, steps) предыдущих ходов этой сессии."""
     known = flagger.times_from(user_msg) | flagger.times_from(steps_json)
+    done_before = False
     for prev_msg, prev_steps in prior:
         known |= flagger.times_from(prev_msg) | flagger.times_from(prev_steps)
+        done_before |= bool(set(flagger.events(json.loads(prev_steps or "[]")))
+                            & {"booked", "rescheduled", "cancelled", "callback"})
     return flagger.compute(user_msg=user_msg, reply=reply, steps=steps, latency=latency,
                            fallbacks=fallbacks, error=error, known_times=known,
-                           prev_user_msg=prior[-1][0] if prior else None)
+                           prev_user_msg=prior[-1][0] if prior else None,
+                           done_before=done_before)
 
 
 def reflag() -> int:

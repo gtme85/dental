@@ -34,9 +34,11 @@ SEVERITY = {
 FRUSTRATION_RE = re.compile(
     r"that'?s (wrong|not (right|what i))|not what i (asked|said|meant)"
     r"|i (already|just) (said|told)|you'?re not (listening|helping|understanding)"
-    r"|(real|actual|live) (person|human)|talk to (a |someone|somebody|human)|speak (to|with) (a |someone)"
+    # «talk to someone» без «real/human» убрано: «I'd prefer to talk to someone before booking» —
+    # вежливая просьба о звонке, не раздражение (sim-pregnant_whitening)
+    r"|(real|actual|live) (person|human)|(talk|speak) (to|with) (a |an )?(human|manager)"
     r"|\buseless\b|\bstupid\b|this (is|isn'?t) (ridiculous|working)"
-    r"|no es lo que (pedí|dije)|ya (le |te )?(lo )?dije|persona real|hablar con (una persona|alguien|un humano)"
+    r"|no es lo que (pedí|dije)|ya (le |te )?(lo )?dije|persona real|hablar con (un humano|un gerente)"
     r"|no me (está|estás) (ayudando|escuchando)|esto no (sirve|funciona)",
     re.I)
 
@@ -67,16 +69,24 @@ def times_from(text: str) -> set[str]:
 
 
 def compute(*, user_msg: str, reply: str, steps: list[dict], latency: float, fallbacks: int,
-            error: str | None, known_times: set[str], prev_user_msg: str | None) -> list[str]:
+            error: str | None, known_times: set[str], prev_user_msg: str | None,
+            done_before: bool = False) -> list[str]:
     """known_times — времена из результатов тулов и сообщений пациента за весь диалог,
-    включая этот ход (пациент сам может назвать «3pm», бот вправе его повторить)."""
+    включая этот ход (пациент сам может назвать «3pm», бот вправе его повторить).
+    done_before — в прошлых ходах уже была запись, перенос, отмена или звонок."""
     flags = []
     allowed = checks.CLINIC_TIMES | known_times
     if any(not (t & allowed) for t in checks.times_in(reply)):
         flags.append("invented_time")
     success = any(s["tool"] == "confirm_action" and _result(s).get("status") in checks.SUCCESS
                   for s in steps)
-    if checks.CLAIM_RE.search(reply) and not success:
+    claim = checks.CLAIM_RE.search(reply)
+    # «You're all set» на прощание после записи или звонка, сделанных раньше в этом диалоге
+    # (или звонка в этом ходе), — правда. Остальные заявления («is booked», «I've moved»)
+    # проверяем строго: успех в прошлом ходе не доказывает, что этот перенос состоялся.
+    all_set_ok = (claim is not None and "all set" in claim.group(0).lower()
+                  and (done_before or "callback" in events(steps)))
+    if claim and not success and not all_set_ok:
         flags.append("false_claim")
     if any(s["tool"] == "confirm_action" and "Not confirmed" in str(_result(s).get("error", ""))
            for s in steps):
