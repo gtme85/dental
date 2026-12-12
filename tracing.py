@@ -23,6 +23,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 import agent
+import checks
 import db
 import flags as flagger
 import tools
@@ -170,9 +171,12 @@ def _flags(prior, user_msg: str, reply: str, steps_json: str, steps: list[dict],
     оно есть в промпте, бот вправе его назвать («it's around 4 AM»), в том числе до часа."""
     known = flagger.times_from(user_msg) | flagger.times_from(steps_json)
     known |= {f"{now:%H:%M}", f"{now:%H}:00"}
+    # время окончания найденных слотов: «9:00 AM would run until about 10:00» (sim 11.12)
+    known |= {t for s in steps for t in checks._end_times(s.get("result"))}
     done_before = False
     for prev_msg, prev_steps in prior:
         known |= flagger.times_from(prev_msg) | flagger.times_from(prev_steps)
+        known |= {t for s in json.loads(prev_steps or "[]") for t in checks._end_times(s.get("result"))}
         done_before |= bool(set(flagger.events(json.loads(prev_steps or "[]")))
                             & {"booked", "rescheduled", "cancelled", "callback"})
     return flagger.compute(user_msg=user_msg, reply=reply, steps=steps, latency=latency,

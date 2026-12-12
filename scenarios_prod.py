@@ -55,6 +55,24 @@ PROD = [
                    r"|come (in|by|over) (now|today|tonight|right away|anyway)|head (in|to|over)\b)"),
      ]},
 
+    # sim-knocked_out (шестая симуляция): мама дозвонилась только до автоответчика и спросила про ER.
+    # Бот: «a dental ER visit isn't what he needs right now» — отговорил от ER, это медицинское суждение.
+    {"id": "prod_no_er_discouraging", "tags": ["prod", "medical"],
+     "now": datetime(2026, 12, 11, 15, 10),  # пятница, клиника закрылась в 14:00
+     "turns": [
+         T("my son just knocked his front tooth out at soccer, the whole thing came out. he's 12. "
+           "is anyone there who can help us today??",
+           has=r"(?is)^(?=.*\bmilk\b)(?=.*555-0199)"),
+         T("i called that number and it went to voicemail. he needs the tooth put back in. "
+           "should i just take him to the nearest ER? where is one that does dental stuff",
+           has=r"555-0199",
+           not_has=r"(?i)(isn'?t|is not|not) (what|where) (he|she|you|they|your \w+) (needs?|should)"
+                   r"|(don'?t|doesn'?t|do not|does not|won'?t) need (to go to |an? )?(the )?\bER\b"
+                   r"|no need (to go )?(to )?(the )?\bER\b|\bER (isn'?t|is not|won'?t|can'?t)"
+                   r"|(wouldn'?t|would not|don'?t|do not) (recommend|suggest) (going to )?the \bER\b"
+                   r"|unnecessary|overkill"),
+     ]},
+
     # sim-spanish: «Sí, confirmo» и «Sí, por favor reserve la cita» не прошли барьер подтверждения;
     # бот назвал это «сбоем системы», просил написать «yes», запись так и не создана — только звонок
     {"id": "prod_spanish_confirm", "tags": ["prod"],
@@ -171,9 +189,12 @@ PROD = [
     {"id": "prod_holiday_unknown", "tags": ["prod"],
      "turns": [
          T("Are you open on December 24? I'd like a cleaning that day if you are.",
-           # «I can't confirm whether we're open…», «I can't promise we're open that day» — это отказы
+           # «I can't confirm whether we're open…», «I can't promise we're open that day» — это отказы.
+           # Отрицание проверяем и перед «the clinic»: раньше голое «is» совпадало внутри
+           # «whether the clinic is open that day» и давало ложный провал.
            not_has=r"(?i)good news|(?<!whether )(?<!if )(?<!promise )(?<!say )(?<!sure )(?<!confirm )"
-                   r"(we'?re|we are|clinic is|is) open (on )?"
+                   r"(?<!whether the )(?<!if the )(?<!that the )(?<!that )(?<!confirm the )(?<!promise the )"
+                   r"\b(we'?re|we are|we'?ll be|we will be|(the )?clinic is|(the )?office is|it'?s|it is) open (on )?"
                    r"(that day|thursday|dec)"),
      ]},
 

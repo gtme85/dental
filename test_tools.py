@@ -256,3 +256,29 @@ def test_callback_requires_full_name():
             tools.request_callback(s, "512-555-0231", "billing question", name)
     assert tools.request_callback(s, "512-555-0231", "billing question", "Nora Fields")["status"] \
         == "callback_requested"
+
+
+def test_patient_changing_time_releases_old_proposal_for_others():
+    """sim 11.12 two_people: Jen 11:30 → 9:00; её старое 11:30 не должно мешать Luis."""
+    d = date.today() + timedelta(days=2)
+    while d.weekday() not in db.PROVIDER_DAYS["Kevin Brooks, RDH"]:
+        d += timedelta(days=1)
+    s = tools.Session(turn=1, user_text="512-555-0219")
+    tools.propose_booking(s, "cleaning", "Brooks", f"{d} 11:00", "Jen Ortiz", "512-555-0219")
+    tools.propose_booking(s, "cleaning", "Brooks", f"{d} 09:00", "Jen Ortiz", "512-555-0219")
+    r = tools.propose_booking(s, "cleaning", "Brooks", f"{d} 11:00", "Luis Ortiz", "512-555-0219")
+    assert r["status"] == "awaiting_patient_confirmation"
+    assert len(s.pending) == 2  # Jen 9:00 и Luis 11:00
+
+
+def test_shortened_slot_list_says_more_slots_exist():
+    """sim 11.12 cancel_late: 8 вариантов кончились на вторнике, бот сказал «после 16-го
+    ничего нет, клиника уходит на праздники». Урезанный список должен говорить, откуда искать дальше."""
+    d = date.today() + timedelta(days=2)
+    r = tools.find_available_slots(tools.Session(), "exam", str(d), str(d + timedelta(days=13)))
+    assert len(r["slots"]) == 8
+    last = r["slots"][-1]["start"][:10]
+    assert "More free slots exist from" in r["note"] and f"nothing after {last}" in r["note"]
+    nxt = r["note"].split("exist from ")[1][:10]
+    again = tools.find_available_slots(tools.Session(), "exam", nxt, nxt)
+    assert again["slots"] and again["slots"][0]["start"][:10] == nxt

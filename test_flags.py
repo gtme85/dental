@@ -135,3 +135,13 @@ def test_nothing_else_is_booked_is_not_false_claim():
     import checks
     # sim-insurance_humana 12.12: «Nothing else is booked, so just reply here…»
     assert not checks.CLAIM_RE.search("Nothing else is booked, so just reply here whenever you've decided.")
+
+
+def test_slot_end_time_is_not_invented():
+    # sim 11.12 changes_mind: «Tuesday 9:00 AM would run until about 10:00»
+    from datetime import datetime
+    steps = [{"tool": "find_available_slots", "args": {},
+              "result": {"duration_min": 60, "slots": [{"start": "2026-12-15 09:00"}]}}]
+    f = tracing._flags([], "how long is it?", "It would run until about 10:00.", json.dumps(steps), steps,
+                       1.0, 0, None, datetime(2026, 12, 11, 15, 10))
+    assert "invented_time" not in f

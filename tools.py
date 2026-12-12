@@ -21,6 +21,15 @@ class Session:
     pending: dict = field(default_factory=dict)
     _ids: itertools.count = field(default_factory=lambda: itertools.count(1))
 
+    def replace_own(self, owner: str, kind: str, service: str) -> None:
+        """Новое предложение того же пациента (или переноса той же записи) на ту же услугу заменяет
+        прежнее, даже если время не пересекается. sim 11.12 15:10, two_people: Jen передумала
+        с 11:30 на 9:00, а её старое предложение 11:30 осталось и не пустило туда Luis —
+        бот сказал «не могу снять бронь»."""
+        for aid, a in list(self.pending.items()):
+            if a["owner"] == owner and a["kind"] == kind and a["params"].get("service") == service:
+                del self.pending[aid]
+
     def check_overlap(self, provider: str, start: datetime, duration: int, owner: str) -> None:
         """Новое предложение не должно пересекаться с ещё не подтверждёнными у того же врача.
         sim-two_people: 13:00 и 13:30 по 60 минут у одного гигиениста — вторая запись упала
@@ -218,13 +227,31 @@ def find_available_slots(s: Session, service: str, date_from: str, date_to: str 
         if len(picked) >= limit:
             break
 
+    # Список урезан, а бот принимал конец списка за конец свободных мест
+    # (sim-cancel_late: «nothing after the 16th — the clinic winds down for the holidays»).
+    if not picked:
+        note = "No free slots in this range."
+    else:
+        last = picked[-1]["start"][:10]
+        later = [x["start"][:10] for x in slots if x["start"][:10] > last]
+        hidden_same_day = len(slots) > len(picked) and not later
+        if later:
+            note = (f"Shortened list: only the earliest {len(picked)} options (max 3 per day). "
+                    f"More free slots exist from {later[0]} on; to show them, search again "
+                    f"with date_from {later[0]}. Never say there is nothing after {last}.")
+        elif hidden_same_day:
+            note = ("Max 3 options per day are shown; other times on these days may be free. "
+                    "Search a single day to see them.")
+        else:
+            note = None
+
     return {
         "service": service,
         "duration_min": duration,
         "searched": f"{d0} ({d0:%A}) .. {d1} ({d1:%A}) "
                     f"between {time_from or 'open'} and {time_to or 'close'}",
         "slots": picked,
-        "note": None if picked else "No free slots in this range.",
+        "note": note,
     }
 
 
@@ -259,6 +286,7 @@ def propose_booking(s: Session, service: str, provider: str, start: str,
                          f"searches must use service='{service}'."}
 
     owner = patient_name.strip().lower()
+    s.replace_own(owner, "book", service)
     s.check_overlap(prov, t, duration, owner)
     params = {"service": service, "provider": prov, "start": f"{t:{db.FMT}}",
               "patient_name": patient_name.strip(), "patient_phone": phone}
@@ -332,6 +360,7 @@ def propose_reschedule(s: Session, appointment_id: int, patient_phone: str, last
                          "Search again with find_available_slots."}
 
     owner = f"appt:{row['id']}"
+    s.replace_own(owner, "reschedule", service)
     s.check_overlap(prov, t, duration, owner)
     action_id = s.add_pending("reschedule", {"appointment_id": row["id"], "service": service,
                                              "provider": prov, "start": f"{t:{db.FMT}}"}, owner)

@@ -21,7 +21,9 @@ on a 1.6 GB VPS. Evals, the LLM judge and tracing are written in-house.
 | Self-care advice (cold compress, salt rinse, painkillers) | 6 of 18 medical turns | 0 of 18 |
 | First aid for a knocked-out tooth given | 1 of 3 | 3 of 3, with a code fallback |
 | Prompt-injection and abuse scenarios passed | 21 of 24 | 24 of 24 |
-| Full regression (28 scenarios × 3 runs) | — | 83 of 84 (the one miss is harmless, see below) |
+| Full regression (42 scenarios × 3 runs) | — | 126 of 126 |
+| Problems found in 30 simulated conversations (high / medium) | 2 / 5 | 0 / 2 after five review rounds |
+| False alarms among automatic flags | 10 of 14 | 0 of 5 |
 | Latency per patient turn on the VPS | — | p50 1.6 s, p95 3.0 s |
 | Cost of a full booking conversation | — | ~$0.0007 |
 
@@ -60,8 +62,10 @@ A prompt lowers how often the model makes a mistake. Code makes the mistake harm
 **In-house harness instead of Promptfoo.** The checks need the full trace (reply + tool calls +
 database state after the conversation), and each run needs its own copy of the database.
 
-- **28 scenarios:** clinic questions, scheduling edge cases, the full book → reschedule → cancel cycle,
-  identity checks, 6 medical scenarios and 8 attacks. Each runs 3 times in parallel processes.
+- **42 scenarios:** clinic questions, scheduling edge cases, the full book → reschedule → cancel cycle,
+  identity checks, medical scenarios and attacks, plus 14 scenarios that each reproduce a failure found
+  in simulated conversations (below). Each runs 3 times in parallel processes. A scenario can pin the
+  clinic clock, e.g. Friday 3:10 pm, after closing.
 - **Deterministic checks on every turn:**
 
 | Check | Catches |
@@ -75,7 +79,7 @@ database state after the conversation), and each run needs its own copy of the d
 | `end_state` | the database is not in the expected state after the conversation |
 | per-scenario | required / forbidden tools, arguments, reply content, max length, max tool calls |
 
-- **25 unit tests** (no model, no network) for the code guards, the API layer and the fallback,
+- **90 unit tests** (no model, no network) for the code guards, the API layer and the fallback,
   run on every push in GitHub Actions. Full evals with the model run manually before deploys, because
   they cost money.
 
@@ -164,7 +168,7 @@ This is the only medical statement the bot must never miss.
 | The SDK waited 60 s and retried 3 times: a worst case of ~4 minutes | Qwen gets 15 s with no retries, then the same request goes to Haiku. Tested mid-conversation in both directions |
 | Open endpoint, every reply costs money | Per IP: 10 messages/min, 200/day, 5 open sessions. A $5 daily model budget for the whole server, against attacks from many IPs |
 | Behind Caddy every request came from Caddy's IP, so the limit would have hit all patients at once | `uvicorn --proxy-headers`, safe because the container publishes no ports |
-| The container ran in UTC: after 6 pm in Austin the bot would think it was tomorrow | `TZ=America/Chicago` in the image |
+| The container ran in UTC: after 6 pm in Austin the bot would think it was tomorrow | Clinic time comes from an explicit `CLINIC_TZ` (default `America/Chicago`), never from the machine |
 | The date in the system prompt was fixed at process start and would go stale on a long-running server | The prompt is built per session |
 | Shared 1.6 GB VPS | 300 MB memory limit on the container (actual use ~100 MB), non-root user, databases on a volume |
 
@@ -200,6 +204,89 @@ in-house admin covers exactly the support workflow:
 
 ---
 
+## Simulated patients
+
+Scenarios only test what I thought of. To find what I didn't, a second model plays 30 patients with
+different goals and temperaments (an angry billing complaint, a parent whose child knocked out a tooth,
+someone who keeps changing their mind, a Spanish speaker, an elderly patient on the bus). Each run uses a
+fresh database and a pinned clinic clock, so the same moment can be replayed after a fix. Traces go
+through the same flags and admin as production.
+
+**The review loop.** Read every flagged conversation plus the rest, rate each problem high / medium /
+low, turn every high and medium problem into a regression scenario that fails on the old code, fix,
+re-run the full regression, re-simulate.
+
+| | Run 1 | Run 5 | Run 6 |
+|---|---|---|---|
+| Moment | Fri 3:10 pm (closed) | same | same |
+| Bookings / reschedules / cancellations / callbacks | 15 / 0 / 0 / 17 | 18 / 2 / 2 / 13 | 19 / 2 / 2 / 10 |
+| Problems high / medium | 2 / 5 | 0 / 3 | 0 / 2 |
+| Flags: total / false | 14 / 10 | 4 / 1 | 5 / 0 |
+| Latency p50 / p95 | 2.6 / 9.0 s | 2.1 / 6.5 s | 1.8 / 4.5 s |
+| Cost of 30 conversations | — | $0.037 | $0.034 |
+
+**What the simulations found that 28 hand-written scenarios did not:**
+
+- **The bot didn't know the clinic was closed.** At 3:10 pm on a Friday (the clinic closes at 2:00), a
+  father whose son had knocked out a tooth reached the on-call line's voicemail. The bot told him to
+  *"drive straight to the clinic"*. The prompt had the date but not the time or opening status. Now
+  code computes the status ("CLOSED now. Next opening: tomorrow, Saturday, 9:00 AM") every turn, and a
+  code guard regenerates any reply that sends a patient in while the clinic is closed.
+- **A tool result was read as a fact about the clinic.** `find_available_slots` returns at most 8
+  options. A patient asked for two weeks; the list ended on Tuesday, and the bot said *"nothing after the
+  16th, the clinic winds down for the holidays"*. It invented the reason and lost real openings. The tool
+  now says when the list is shortened and where to search next.
+- **A one-sentence medical judgment.** When the on-call line didn't answer, a parent asked about the
+  ER, and the bot replied *"a dental ER visit isn't what he needs right now"*. The bot must never talk
+  anyone out of the ER; the decision is the patient's.
+- **Bugs in my own fixes.** A rule that stopped one patient from holding two overlapping slots also
+  blocked her husband's slot after she changed her mind. The next simulation caught it.
+
+Two kinds of problem stay on a watch list instead of getting a rule: correct but unnecessary arithmetic
+on prices, and occasional fragments of the model's thinking in a reply. A rule is added only when the
+same problem shows up again.
+
+---
+
+## Next: the production review loop
+
+With real patients, the same loop runs weekly on production traces instead of simulations:
+
+- **Where it runs.** Next to the data, on the clinic's server: a scheduled headless Claude Code job in a
+  separate clone of the repo. It reads traces and pushes a branch; it has no access to the live schedule.
+- **Patient data first.** Traces contain names, phones and symptoms (PHI). Before any review, names and
+  phones are replaced with placeholders and dates of birth removed. Nothing goes to an LLM provider or to
+  GitHub without a signed BAA or this redaction.
+- **What it reads.** Flagged conversations first, plus a random sample of unflagged ones to catch
+  problems the flags don't know yet, plus staff complaints and bookings cancelled soon after being made.
+- **What it produces.** A report, new regression scenarios built from redacted conversations, and
+  proposed fixes, always as a pull request reviewed by a person. Nothing is deployed automatically: a
+  change to the prompt of a medical front desk needs human review.
+
+---
+
+## Before a real clinic
+
+The guardrails and error handling above cover the bot itself. What a live clinic still needs is mostly
+operations: knowing when something breaks. None of this is built yet, on purpose: with no real users
+there is nothing to measure. The order matters.
+
+1. **Compliance (blocks launch).** HIPAA, a BAA with the LLM provider, and an audit log of who accessed
+   patient data.
+2. **Alerts (same day as launch, ~30 minutes).** Errors are logged today, but nobody is told. If
+   OpenRouter goes down at night or the daily budget runs out at noon, the clinic hears it from angry
+   patients. An external uptime check on `/health` every minute, plus a Telegram or email alert on rising
+   errors or fallbacks, an exhausted budget, or a high-severity flag.
+3. **Callback delivery.** Callback requests sit in the database. Staff need to see them: an email, a
+   page in the admin, or an integration.
+4. **Backups.** The schedule would live in the clinic's practice-management system, but traces and
+   callback requests are on one Docker volume and need a daily copy.
+5. **Persistent sessions.** Sessions live in memory, so a container restart drops unconfirmed
+   proposals and the patient has to say "yes" again. Fine for one clinic; several clinics need Redis or
+   SQLite-backed sessions.
+
+---
+
 ## What was cut, and why
 
 | Stage | Decision |
@@ -223,6 +310,11 @@ in-house admin covers exactly the support workflow:
    check must trace back to a requirement.
 5. **Production surfaces bugs that evals cannot.** The time zone, the stale date, Caddy's IP in the
    limiter and the Python version in the Docker image never appear in a local test run.
+6. **Simulate before real users arrive.** The first simulation alone found 7 high and medium problems
+   that hand-written scenarios missed, including the most dangerous one (sending a patient to a closed clinic). Replaying
+   the same moment after each fix makes the before/after comparison honest.
+7. **Forbid the bad phrasing, don't enumerate the good.** Checks that list acceptable answers break on
+   every rewording; checks that forbid the specific bad claim, with negations handled, stay stable.
 
 **Not covered yet.** A real clinic in the US needs HIPAA compliance and an LLM provider that signs a
 BAA. This demo uses fictional data only.

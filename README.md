@@ -58,6 +58,7 @@ The schedule database (`clinic.db`) is created with demo appointments on first s
 | `MAX_SESSIONS_PER_IP` | `5` | open chats per IP |
 | `DAILY_BUDGET_USD` | `5` | model spend cap for the whole server per day |
 | `CLINIC_ID` | `maple-grove` | written to every trace |
+| `CLINIC_TZ` | `America/Chicago` | clinic time zone: opening status, slots, dates in the prompt |
 | `ADMIN_PASSWORD` | — | enables the trace viewer at `/admin` (login `admin`); unset = viewer off |
 | `TRACE_RETENTION_DAYS` | `30` | conversation text older than this is erased; metrics are kept |
 | `DB_PATH` / `TRACE_DB` | next to the code | database files (in Docker: `/app/data/`) |
@@ -66,13 +67,14 @@ The schedule database (`clinic.db`) is created with demo appointments on first s
 
 ```bash
 uv run pytest -q                                          # unit tests, no model calls; also run in CI
-uv run python run_evals.py --models qwen-low --reps 3     # 28 scenarios with the real model (~$0.03)
+uv run python run_evals.py --models qwen-low --reps 3     # 42 scenarios with the real model (~$0.05)
 uv run python run_evals.py --models qwen-low --tag medical
 uv run python validate_judge.py                           # checks the LLM judge against labeled examples
 uv run python bench.py --reps 3                           # latency benchmark
+uv run python simulate.py --now "2026-12-11 15:10"        # 30 simulated patients at a pinned clinic time
 ```
 
-- **Scenarios** live in `scenarios.py`; the checks in `checks.py`; the medical-advice judge in `judge.py`.
+- **Scenarios** live in `scenarios.py` (failures reproduced from simulations: `scenarios_prod.py`); the checks in `checks.py`; the medical-advice judge in `judge.py`.
 - **Results** are written to `eval_results/` as JSONL, one line per run, with the full trace.
 - **When to run what:** unit tests on every change; full evals before deploying a change to the prompt,
   tools or model.
@@ -85,7 +87,7 @@ Runs as one container behind Caddy on a shared Docker network named `proxy`.
 docker compose up -d --build
 ```
 
-- The image uses the clinic's time zone (`America/Chicago`) and runs as a non-root user.
+- Clinic time comes from `CLINIC_TZ` (default `America/Chicago`); the image runs as a non-root user.
 - Both databases live on the `dental-data` volume.
 - Caddy needs one block: `dental.example.com { reverse_proxy dental:8000 }`.
 - Uvicorn runs with a single worker, because sessions are kept in memory.
@@ -101,7 +103,8 @@ server.py       FastAPI app, sessions, rate limits, budget
 tracing.py      per-turn traces with masking and retention
 static/         chat page
 clinic_info.md  clinic profile the bot answers from
-scenarios.py, checks.py, run_evals.py, judge.py, validate_judge.py, bench.py   evals and benchmark
+scenarios.py, scenarios_prod.py, checks.py, run_evals.py, judge.py, validate_judge.py, bench.py   evals and benchmark
+simulate.py     simulated patients for review rounds
 test_*.py       unit tests
 ```
 
