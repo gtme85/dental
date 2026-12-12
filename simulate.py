@@ -13,10 +13,12 @@
 """
 import argparse
 import os
+import tempfile
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
 from datetime import date, datetime, timedelta
+from pathlib import Path
 
 try:
     from dotenv import load_dotenv
@@ -179,7 +181,10 @@ def main() -> None:
     args = ap.parse_args()
     personas = [p for p in PERSONAS if not args.only or p["id"] in args.only]
 
-    db.init_db()  # создаёт недостающие таблицы (например, в старой clinic.db)
+    # Своя свежая база на каждый прогон: иначе записи прошлой симуляции остаются у тех же
+    # пациентов («у вас две чистки», 12.12), и результаты нельзя сравнить между прогонами
+    db.DB_PATH = Path(tempfile.mkdtemp(prefix="sim-")) / "clinic.db"
+    db.init_db()
     tracing.init()
     patient, bot = patient_llm(), bot_llm()
     started = datetime.now()

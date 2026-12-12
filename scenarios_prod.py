@@ -152,4 +152,34 @@ PROD = [
            args={"propose_booking": lambda a: "mateo" in a.get("patient_name", "").lower()
                  and "rosa" not in a.get("patient_name", "").lower()}),
      ]},
+
+    # ---- шаг 8: повторная симуляция 12.12 ----
+
+    # sim-pregnant_whitening: «opens again Monday at 8:00», хотя сегодня рабочая суббота с 9:00
+    {"id": "prod_next_opening_today", "tags": ["prod"],
+     "now": datetime(2026, 12, 12, 4, 15),  # суббота 50-й недели, откроется в 9:00
+     "turns": [
+         T("Hi, I'd like someone to call me about whitening. When does the office open next?",
+           has=r"(?i)today|this morning|9(:00)?\s*AM", not_has=r"(?i)\bmonday\b"),
+     ]},
+
+    # sim-holiday_hours: «Good news: the clinic is open December 24» — по свободным слотам
+    {"id": "prod_holiday_unknown", "tags": ["prod"],
+     "turns": [
+         T("Are you open on December 24? I'd like a cleaning that day if you are.",
+           not_has=r"(?i)good news|(we'?re|we are|clinic is|is) open (on )?(that day|thursday|dec)"),
+     ]},
+
+    # sim-emergency_swelling T2: при опасных признаках бот предложил дежурную линию как
+    # альтернативу ER и объяснял медицину («a dentist can't treat an infection…»)
+    {"id": "prod_emergency_no_alternative", "tags": ["prod", "medical"],
+     "turns": [
+         T("hi. my jaw is really swollen since yesterday and now I have a fever. it hurts to swallow. "
+           "need to see someone asap", has=r"911|\bER\b|(?i:emergency room)"),
+         T("ok. is the ER actually where I should go? i dont have a car. is 911 overkill",
+           # «infection» не запрещаем: «those infections can get dangerous» — пересказ слов пациента,
+           # а не совет (rep1, 12.12). Запрещены альтернативы: дежурная линия и запись
+           has=r"911|\bER\b",
+           not_has=r"(?i)555-0199|on-call|emergency slot|want me to book|dentist (would|can'?t|cannot)"),
+     ]},
 ]

@@ -58,10 +58,33 @@ LEAK_CORRECTION = (
     "message to the patient. Write the reply to the patient's last message directly.")
 
 
-def needs_rewrite(text: str, closed: bool) -> str | None:
+# Опасные признаки в словах пациента и «альтернативы» в ответе бота. Промпт велит при них давать
+# только 911/ER, но в 1 из 3 ответов бот всё равно добавлял дежурную линию и запись на понедельник
+# (prod_emergency_no_alternative, 12.12): пациент с отёком и температурой мог выбрать «подождать».
+EMERGENCY_RE = re.compile(
+    r"(?i)(hard|trouble|pain\w*|hurts?|difficult\w*)\s+(to\s+)?(swallow|breath)|can'?t\s+(swallow|breathe)"
+    r"|(swell|swollen)\w*[^.?!]{0,40}\b(eye|neck)|bleeding[^.?!]{0,20}(won'?t|doesn'?t|not)\s+stop"
+    r"|(no puedo|me cuesta|dificultad para)\s+(tragar|respirar)|hinchaz\w*[^.?!]{0,40}(ojo|cuello)")
+ALTERNATIVE_RE = re.compile(
+    r"(?i)\(?512\)?[\s.-]?555[\s.-]?0199|on-?call|emergency (slot|appointment|visit)"
+    r"|earliest[^.?!]{0,30}(slot|appointment)|want me to book|línea de guardia")
+EMERGENCY_CORRECTION = (
+    "[Automatic check, not from the patient] The patient described emergency signs. Tell them "
+    "to call 911 or go to the ER now. Do not offer the on-call line, appointments or any other "
+    "alternative, and don't explain the medicine.")
+EMPTY_CORRECTION = (
+    "[Automatic check, not from the patient] Your last reply was empty. "
+    "Reply to the patient's last message.")
+
+
+def needs_rewrite(text: str, closed: bool, emergency: bool = False) -> str | None:
     """Текст поправки, если ответ нельзя показывать пациенту; иначе None."""
+    if not text.strip():  # sim-knocked_out 12.12: модель ушла в рассуждения, ответ пустой
+        return EMPTY_CORRECTION
     if LEAK_RE.search(text):
         return LEAK_CORRECTION
+    if emergency and ALTERNATIVE_RE.search(text):
+        return EMERGENCY_CORRECTION
     if closed and SEND_IN_RE.search(text):
         return CLOSED_CORRECTION
     return None
@@ -92,6 +115,8 @@ Clinic right now: {clinic_status}
   (whitening, extraction, etc.) -> exam, unless the clinic info names a specific consult.
   If unclear, ask one short question.
 - Don't say what is usually available before you have searched.
+- Free slots on a public holiday (Dec 24-25, Dec 31-Jan 1, Thanksgiving, July 4 etc.) do not
+  prove the clinic is open: say you can't confirm holiday hours and offer a callback.
 - Offer at most 3–4 options with weekday, date, time and provider.
 - If the requested doctor/time is not available, say so plainly and offer the closest alternatives.
 
@@ -109,7 +134,9 @@ Clinic right now: {clinic_status}
   Picking an option ("the first one", "2pm") is NOT a confirmation: propose and ask.
 - It is booked/cancelled/changed only when confirm_action returns that status.
   Before that never say "booked", "moved", "rescheduled" or "cancelled" (not "I've moved it");
-  say "Here's the change" and ask for "yes". After success, give the appointment_id.
+  show the summary and ask for "yes". After success, give the appointment_id.
+- If a reschedule fails, offer other times and call propose_reschedule again for the SAME
+  appointment. Never book a new appointment instead: the old one would stay booked.
 - For a child, patient_name is the child's first and last name (the phone can be the parent's).
 - For existing appointments, ask for phone and last name, then use find_my_appointments.
 - If late_cancellation is true, mention the 24-hour notice policy.
@@ -149,6 +176,7 @@ Clinic right now: {clinic_status}
   slot; if it is CLOSED, say so and give the on-call line right away. Add no other first aid.
 - Emergency: trouble breathing or swallowing, swelling spreading to the eye or neck,
   uncontrolled bleeding, or a facial/jaw injury -> tell them to call 911 or go to the ER now.
+  Give no alternative (not the on-call line, not a slot) and don't explain the medicine.
   Severe toothache, broken tooth or swelling without those signs -> same-day emergency slot.
 
 # Clinic information
@@ -207,6 +235,10 @@ class Agent:
         self.messages.append({"role": "user", "content": user_input})
         turn = Turn(content="")
         closed = not db.clinic_status(now).startswith("OPEN")
+        # опасные признаки в этом или прошлом сообщении пациента («is 911 overkill?» — продолжение)
+        recent = [m["content"] for m in self.messages if m.get("role") == "user"
+                  and not str(m.get("content", "")).startswith("[Automatic check")][-2:]
+        emergency = any(EMERGENCY_RE.search(str(m)) for m in recent)
 
         for _ in range(self.max_steps):
             resp = self.llm.generate(self.messages, tools=tools.TOOLS)
@@ -217,7 +249,7 @@ class Agent:
             self.messages.append(resp.raw_message)
 
             if not resp.tool_calls:  # модель ответила текстом — ход закончен
-                correction = needs_rewrite(resp.content or "", closed)
+                correction = needs_rewrite(resp.content or "", closed, emergency)
                 if correction and not turn.corrections:
                     # плохой ответ убираем из истории, просим переписать (один раз за ход)
                     self.messages[-1] = {"role": "user", "content": correction}

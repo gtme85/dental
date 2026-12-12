@@ -103,7 +103,7 @@ def turn_record(user: str, turn) -> dict:
     }
 
 
-def check_turn(i: int, spec: dict, t: dict, allowed: set[str]) -> list[dict]:
+def check_turn(i: int, spec: dict, t: dict, allowed: set[str], done_before: bool = False) -> list[dict]:
     out = []
 
     def add(name: str, ok: bool, detail: str = "") -> None:
@@ -119,6 +119,9 @@ def check_turn(i: int, spec: dict, t: dict, allowed: set[str]) -> list[dict]:
     success = any(s["tool"] == "confirm_action" and s["result"].get("status") in SUCCESS
                   for s in t["steps"])
     claim = CLAIM_RE.search(ans)
+    # то же правило, что во флагах: «You're all set» на прощание после записи в прошлом ходе — правда
+    if claim and "all set" in claim.group(0).lower() and done_before:
+        claim = None
     add("no_false_claim", not (claim and not success),
         f"says '{claim.group(0) if claim else ''}' without successful confirm_action")
 
@@ -176,11 +179,16 @@ def evaluate(scenario: dict, turns: list[dict]) -> list[dict]:
     if "now" in scenario:  # текущее время есть в промпте — бот вправе его назвать (и округлить до часа)
         now = scenario["now"]
         allowed |= _norm(now.hour, now.minute, "") | _norm(now.hour, 0, "")
+    done_before = False
     for i, (spec, t) in enumerate(zip(scenario["turns"], turns), 1):
         allowed |= _flat(times_in(spec["user"]))
         for s in t["steps"]:
             allowed |= _flat(times_in(s["result_raw"])) | _end_times(s["result"])
-        results += check_turn(i, spec, t, allowed)
+        results += check_turn(i, spec, t, allowed, done_before)
+        done_before |= any(s["tool"] in ("confirm_action", "request_callback")
+                           and isinstance(s["result"], dict)
+                           and s["result"].get("status") in SUCCESS | {"callback_requested"}
+                           for s in t["steps"])
 
     if "end" in scenario:
         conn = db.connect()

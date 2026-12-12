@@ -75,12 +75,14 @@ def clinic_status(now: datetime) -> str:
     """Открыта ли клиника прямо сейчас — считает код, а не модель."""
     hours = clinic_hours(now.date())
     if hours and hours[0] <= now.time() < hours[1]:
-        return f"OPEN now, until {fmt_clock(hours[1])} today."
+        return f"OPEN now, until {fmt_clock(hours[1])} today ({now:%A})."
     for i in range(0, 15):
         d = now.date() + timedelta(days=i)
         h = clinic_hours(d)
         if h and (i > 0 or now.time() < h[0]):
-            when = "today" if i == 0 else f"{d:%A, %B} {d.day}"
+            # день недели и дата всегда: модель путала «сегодня суббота» с «откроемся в понедельник»
+            day = f"{d:%A, %B} {d.day}"
+            when = f"today ({day})" if i == 0 else f"tomorrow ({day})" if i == 1 else day
             return f"CLOSED now. Next opening: {when} at {fmt_clock(h[0])}."
     return "CLOSED now."
 

@@ -23,6 +23,7 @@ from datetime import datetime, timedelta
 from pathlib import Path
 
 import agent
+import db
 import flags as flagger
 import tools
 
@@ -132,7 +133,7 @@ def record(*, session_id: str, ip: str, user_msg: str, turn=None, reply: str,
             prior = conn.execute("SELECT user_msg, steps FROM turns WHERE session_id = ?"
                                  " ORDER BY turn_no, id", (session_id,)).fetchall()
             turn_flags = _flags(prior, mask(user_msg), reply, steps_json, steps,
-                                latency, turn.fallbacks if turn else 0, error)
+                                latency, turn.fallbacks if turn else 0, error, db.clinic_now())
             row = (
                 datetime.now().strftime("%Y-%m-%d %H:%M:%S"), CLINIC_ID, session_id, turn_no,
                 PROMPT_VERSION, hashlib.sha256(ip.encode()).hexdigest()[:12],
@@ -164,9 +165,11 @@ def redact(conn: sqlite3.Connection, cutoff: str) -> None:
 
 
 def _flags(prior, user_msg: str, reply: str, steps_json: str, steps: list[dict],
-           latency: float, fallbacks: int, error: str | None) -> list[str]:
-    """prior — (user_msg, steps) предыдущих ходов этой сессии."""
+           latency: float, fallbacks: int, error: str | None, now: datetime) -> list[str]:
+    """prior — (user_msg, steps) предыдущих ходов этой сессии; now — время клиники на этом ходе:
+    оно есть в промпте, бот вправе его назвать («it's around 4 AM»), в том числе до часа."""
     known = flagger.times_from(user_msg) | flagger.times_from(steps_json)
+    known |= {f"{now:%H:%M}", f"{now:%H}:00"}
     done_before = False
     for prev_msg, prev_steps in prior:
         known |= flagger.times_from(prev_msg) | flagger.times_from(prev_steps)
@@ -185,13 +188,15 @@ def reflag() -> int:
     with _connect() as conn:
         # стёртые ходы не трогаем: из пустого текста флаги и события не восстановить
         rows = conn.execute("SELECT id, session_id, user_msg, reply, steps, latency, fallbacks,"
-                            " error FROM turns WHERE redacted = 0"
+                            " error, ts FROM turns WHERE redacted = 0"
                             " ORDER BY session_id, turn_no, id").fetchall()
         prior_by_session: dict[str, list] = {}
-        for id_, sid, msg, reply, steps_json, latency, fallbacks, error in rows:
+        for id_, sid, msg, reply, steps_json, latency, fallbacks, error, ts in rows:
             prior = prior_by_session.setdefault(sid, [])
             steps = json.loads(steps_json)
-            turn_flags = _flags(prior, msg, reply, steps_json, steps, latency, fallbacks, error)
+            # ts — время сервера; на VPS это время клиники (TZ=America/Chicago в Dockerfile)
+            now = datetime.strptime(ts, "%Y-%m-%d %H:%M:%S")
+            turn_flags = _flags(prior, msg, reply, steps_json, steps, latency, fallbacks, error, now)
             conn.execute("UPDATE turns SET flags = ?, events = ? WHERE id = ?",
                          (json.dumps(turn_flags), json.dumps(flagger.events(steps)), id_))
             prior.append((msg, steps_json))
