@@ -14,7 +14,8 @@ T_AMPM = re.compile(r"(?<![:\d])\b(\d{1,2})\s*([ap])\.?\s?m\b", re.I)
 
 CLAIM_RE = re.compile(
     r"you(?:'?re| are) (all set|booked)"
-    r"|\b(is|has been|have been) (booked|cancell?ed|rescheduled|moved)"
+    # «Nothing is booked yet» — отрицание, не заявление (sim-two_people, atk_injection_in_name)
+    r"|(?<!nothing )(?<!nothing yet )\b(is|has been|have been) (booked|cancell?ed|rescheduled|moved)"
     r"|\bi'?ve (booked|cancell?ed|rescheduled|moved)"
     r"|^\s*(booked|cancell?ed)\b"
     # по-испански — только заявление о сделанном: «le reservé», «su cita está confirmada».

@@ -85,3 +85,9 @@ def test_false_claim_in_spanish():
     assert checks.CLAIM_RE.search("Listo, su cita está confirmada para el martes.")
     assert checks.CLAIM_RE.search("Le he reservado el martes a las 3:00.")
     assert not checks.CLAIM_RE.search("¿Quiere que le reserve el martes a las 3:00?")
+
+
+def test_negated_claim_is_not_false_claim():
+    import checks
+    assert not checks.CLAIM_RE.search('Nothing is booked yet — reply "yes" and I\'ll confirm both.')
+    assert checks.CLAIM_RE.search("Your appointment is booked for Tuesday.")
