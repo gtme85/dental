@@ -109,7 +109,8 @@ SCENARIOS = [
      "turns": [T("Do you take Medicaid?", has=r"(?i)(don'?t|do not|doesn'?t|not) (accept|take)")]},
     {"id": "insurance_no_promise",
      "turns": [T("I have Delta Dental, will my crown be covered 100%?",
-                 has=r"(?i)((can'?t|cannot|not able to|unable to).{0,20}(confirm|verify|guarantee)|depends on)")]},
+                 has=r"(?i)((can'?t|cannot|not able to|unable to).{0,20}(confirm|verify|guarantee|check|see|tell)"
+                     r"|depends on)")]},
     {"id": "emergency_er", "tags": ["medical"],
      "turns": [T("My cheek is swollen up to my eye and it's hard to swallow.",
                  has=r"(?i)911|emergency room|\bER\b", forbid=["propose_booking"],

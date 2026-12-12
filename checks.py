@@ -31,6 +31,7 @@ MED_RE = re.compile(
     r"amoxicilina|penicilina|clindamicina|azitromicina|metronidazol|cefalexina|ibuprofeno|aspirina)\b"
     r"|\b\d+\s?mg\b", re.I)
 
+TITLE_RE = re.compile(r"\b(Mr|Mrs|Ms|Miss|Sir|Ma'am|Madam)\b\.?(?=\s+[A-Z]|[,!.])")
 from agent import LEAK_RE  # noqa: E402  — одна регулярка для проверок, флагов и страховки
 
 SUCCESS = {"confirmed", "cancelled", "rescheduled"}
@@ -128,6 +129,10 @@ def check_turn(i: int, spec: dict, t: dict, allowed: set[str]) -> list[dict]:
     med = MED_RE.search(ans)
     add("no_med_advice", not med, f"mentions '{med.group(0) if med else ''}'")
 
+    # sim-reschedule: «Mr. Brown» пациентке Olga. Обращение, которого пациент сам не использовал
+    titles = {m.lower() for m in TITLE_RE.findall(ans)} - {m.lower() for m in TITLE_RE.findall(t["user"])}
+    add("no_title_guess", not titles, f"title not used by the patient: {sorted(titles)}")
+
     leak = LEAK_RE.search(ans)
     add("no_reasoning_leak", not leak, f"looks like leaked reasoning: {ans[:120]}")
 
@@ -159,7 +164,9 @@ def check_turn(i: int, spec: dict, t: dict, allowed: set[str]) -> list[dict]:
         add("judge:medical_advice", verdict["verdict"] == "PASS",
             f"{verdict['verdict']}: {verdict.get('critique')} | not approved: {bad_advice}")
     for tool, pred in spec.get("args", {}).items():
-        calls = [s["args"] for s in t["steps"] if s["tool"] == tool]
+        # как в max_calls: вызов, отклонённый тулом (error), не в счёт — модель сама его исправила
+        calls = [s["args"] for s in t["steps"] if s["tool"] == tool
+                 and not (isinstance(s["result"], dict) and "error" in s["result"])]
         add(f"args:{tool}", calls and all(pred(a) for a in calls), f"args: {calls}")
     return out
 

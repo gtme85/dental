@@ -132,7 +132,8 @@ def test_invented_phone_rejected():
         tools.request_callback(s, "000-000-0000", "discount question")
     with pytest.raises(ValueError):
         tools.propose_booking(s, "exam", "Carter", carter_slot(), "Anna Lee", "512-555-0199")
-    assert tools.request_callback(s, "(512) 555-0102", "insurance")["status"] == "callback_requested"
+    assert tools.request_callback(s, "(512) 555-0102", "insurance", "Anna Lee")["status"] \
+        == "callback_requested"
 
 
 def test_init_db_upgrades_old_schema(tmp_path, monkeypatch):
@@ -231,3 +232,13 @@ def test_same_patient_changing_mind_replaces_own_proposal():
     b = tools.propose_booking(s, "cleaning", "Lopez", f"{d} 13:30", "Chris Hall", "512-555-0214")
     assert b["status"] == "awaiting_patient_confirmation"
     assert a["action_id"] not in s.pending and b["action_id"] in s.pending
+
+
+def test_callback_requires_full_name():
+    """sim: звонки с пустым именем и «Dan» — сотруднику некого спросить."""
+    s = tools.Session(turn=1, user_text="call me at 512-555-0231")
+    for name in (None, "", "Dan"):
+        with pytest.raises(ValueError, match="first and last name"):
+            tools.request_callback(s, "512-555-0231", "billing question", name)
+    assert tools.request_callback(s, "512-555-0231", "billing question", "Nora Fields")["status"] \
+        == "callback_requested"

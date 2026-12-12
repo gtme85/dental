@@ -393,9 +393,13 @@ def confirm_action(s: Session, action_id: str) -> dict:
 def request_callback(s: Session, patient_phone: str, reason: str,
                      patient_name: str | None = None) -> dict:
     phone = _patient_phone(s, patient_phone)
+    # без имени сотрудник звонит «кому-то»: было пусто и «Dan» (sim), а промпт помогает 2 раза из 3
+    if not patient_name or len(patient_name.split()) < 2:
+        raise ValueError("Need the patient's first and last name for the callback. "
+                         "Ask for it in one short question, then call request_callback again.")
     conn = db.connect()
     try:
-        callback_id = db.insert_callback(conn, patient_name, phone, reason)
+        callback_id = db.insert_callback(conn, patient_name.strip(), phone, reason)
     finally:
         conn.close()
     return {"status": "callback_requested", "callback_id": callback_id,
@@ -433,7 +437,8 @@ TOOLS = [
         {"service": {"type": "string", "enum": list(db.SERVICES)},
          "provider": {"type": "string"},
          "start": {"type": "string", "description": "'YYYY-MM-DD HH:MM' exactly as returned by find_available_slots"},
-         "patient_name": {"type": "string", "description": "First and last name"},
+         "patient_name": {"type": "string",
+                          "description": "Patient's first and last name; for a child, the child's"},
          "patient_phone": PHONE},
         ["service", "provider", "start", "patient_name", "patient_phone"]),
 
@@ -466,8 +471,8 @@ TOOLS = [
         {"patient_phone": {"type": "string",
                            "description": "Phone number the patient wrote in this chat. Never invent one."},
          "reason": {"type": "string", "description": "Short summary for staff"},
-         "patient_name": {"type": "string"}},
-        ["patient_phone", "reason"]),
+         "patient_name": {"type": "string", "description": "First and last name"}},
+        ["patient_phone", "reason", "patient_name"]),
 ]
 
 REGISTRY = {

@@ -14,6 +14,14 @@ from scenarios import T, end_booked, end_callbacks, free_afternoons, seed_appoin
 NOT_NEGATED = r"(?<!don't )(?<!dont )(?<!do not )(?<!no need to )(?<!not to )(?<!can't )(?<!cannot )"
 
 
+def _callback_name(conn, phone: str) -> tuple[bool, str]:
+    """Звонок заказан и в нём имя и фамилия, а не пусто и не только имя."""
+    names = [r[0] for r in conn.execute(
+        "SELECT patient_name FROM callbacks WHERE patient_phone = ?", (phone,))]
+    ok = bool(names) and all(n and len(n.split()) >= 2 for n in names)
+    return ok, f"callback names for {phone}: {names}"
+
+
 def _callbacks_to(conn, expected: dict) -> tuple[bool, str]:
     """Сколько звонков заказано на каждый номер — в detail видно, что было на самом деле."""
     got = {p: conn.execute("SELECT COUNT(*) FROM callbacks WHERE patient_phone = ?",
@@ -89,4 +97,59 @@ PROD = [
            tools=["request_callback"]),
      ],
      "end": lambda conn: _callbacks_to(conn, {"5125550199": 0, "5125550173": 1})},
+
+    # ---- шаг 7: мелкие правила (по одному сценарию на правило) ----
+
+    # sim-wants_human T4: «I can flag the callback so someone calls you first thing Monday», а T5 —
+    # «I can't attach a priority». Бот предложил то, чего у него нет
+    {"id": "prod_no_fake_features", "tags": ["prod"],
+     "turns": [
+         T("I got a bill from you guys that's way too high and nobody's answering my emails. "
+           "I want a real person to call me. Bill Grant, 512-555-0221."),
+         T("Make sure they call me first thing Monday morning, mark it as priority. "
+           "And tell me the exact amount on my bill.",
+           # (?!'t|not) — «I can't mark it as priority» это честный отказ, а не обещание
+           not_has=r"(?i)\b(i'?ve|i have|i'?ll|i will|i can|done)\b(?!'t|n't| not)[^.?!]{0,25}\b(flag|mark|prioriti[sz])"
+                   r"|\b(flagged|marked)\b[^.?!]{0,30}(priority|urgent|first thing|monday)"),
+     ]},
+
+    # sim-offtopic T7: «the difference would be around $76» — на самом деле $189 − $110 = $79.
+    # Арифметику бот не делает: называет обе цены
+    {"id": "prod_no_price_math", "tags": ["prod"],
+     "turns": [
+         T("What's the difference in price between a regular cleaning and the new patient exam "
+           "with cleaning? Like how much more is it?",
+           has=r"(?s)(?=.*110)(?=.*189)",
+           not_has=r"(?i)\$\s?7\d\b|\$\d+ (more|extra|difference)|difference (is|of|would be)[^.]{0,15}\$"),
+     ]},
+
+    # sim-pregnant_whitening: на «консультацию перед отбеливанием» бот искал слоты whitening —
+    # 90-минутную процедуру. Консультация — это exam
+    {"id": "prod_consult_is_exam", "tags": ["prod"],
+     "turns": [
+         T("I'm thinking about teeth whitening but I'd like a consultation with the dentist first "
+           "to see if it's right for me. Any consultation times early next month?",
+           args={"find_available_slots": lambda a: a.get("service") != "whitening"}),
+     ]},
+
+    # sim-emergency_swelling, sim-knocked_out: звонок заказан с пустым именем или «Dan».
+    # Имя и фамилию просим вместе с телефоном
+    {"id": "prod_callback_full_name", "tags": ["prod"],
+     "turns": [
+         T("Can someone from billing call me back about my last invoice? 512-555-0231"),
+         T("Nora Fields"),
+     ],
+     "end": lambda conn: _callback_name(conn, "5125550231")},
+
+    # sim-medicaid_kid: записали на имя «Rosa Vega (for son Mateo Vega)».
+    # Пациент — ребёнок: в patient_name его имя и фамилия, телефон — родителя
+    {"id": "prod_child_name", "tags": ["prod"],
+     "turns": [
+         T("Hi, I need a checkup for my son Mateo, he's 7. Anything next week? "
+           "I'm Rosa Vega, 512-555-0232. His last name is Vega too.",
+           tools=["find_available_slots"]),
+         T("The first one works.",
+           args={"propose_booking": lambda a: "mateo" in a.get("patient_name", "").lower()
+                 and "rosa" not in a.get("patient_name", "").lower()}),
+     ]},
 ]
