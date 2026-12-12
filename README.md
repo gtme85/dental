@@ -87,6 +87,15 @@ Runs as one container behind Caddy on a shared Docker network named `proxy`.
 docker compose up -d --build
 ```
 
+Flags are computed when a turn is saved. After a deploy that changes the flag rules (`flags.py`,
+`checks.py` or `tracing.py`), recompute them for stored traces, so old and new conversations are
+flagged the same way. Only flags and events are rewritten; messages are untouched, and turns whose text
+was already erased are skipped.
+
+```bash
+docker exec dental /app/.venv/bin/python tracing.py   # prints "re-flagged N turns"
+```
+
 - Clinic time comes from `CLINIC_TZ` (default `America/Chicago`); the image runs as a non-root user.
 - Both databases live on the `dental-data` volume.
 - Caddy needs one block: `dental.example.com { reverse_proxy dental:8000 }`.
@@ -112,7 +121,6 @@ test_*.py       unit tests
 
 A US clinic needs HIPAA compliance, an LLM provider that signs a BAA, and integration with its
 practice-management system instead of the demo SQLite schedule.
-
 
 
 ---------------------------------------------------------------------------------------
