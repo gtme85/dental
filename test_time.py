@@ -13,17 +13,18 @@ def test_open_now():
 def test_closed_friday_after_two_next_is_saturday():
     # 2026-12-12 — суббота 50-й недели (чётной): клиника работает 9–13
     s = db.clinic_status(datetime(2026, 12, 11, 15, 9))
-    assert s == "CLOSED now. Next opening: tomorrow (Saturday, December 12) at 9:00 AM."
+    assert s == ("CLOSED now. Next opening: tomorrow (Saturday, December 12), 9:00 AM-1:00 PM. "
+                 "This Saturday is an open Saturday.")
 
 
 def test_closed_saturday_odd_week_next_is_monday():
     s = db.clinic_status(datetime(2026, 12, 18, 15, 0))  # пятница, следующая суббота — нечётная неделя
-    assert s == "CLOSED now. Next opening: Monday, December 21 at 8:00 AM."
+    assert s == "CLOSED now. Next opening: Monday, December 21, 8:00 AM-5:00 PM."
 
 
 def test_before_opening_today():
     assert db.clinic_status(datetime(2026, 12, 14, 7, 30)) == \
-        "CLOSED now. Next opening: today (Monday, December 14) at 8:00 AM."
+        "CLOSED now. Next opening: today (Monday, December 14), 8:00 AM-5:00 PM."
 
 
 def test_prompt_has_time_and_status():
@@ -137,3 +138,46 @@ def test_on_call_line_still_fine_without_emergency_signs():
     agent = Agent(llm, now=lambda: datetime(2026, 12, 11, 15, 10))
     turn = agent.run("My son just knocked his front tooth out. What do we do?")
     assert turn.corrections == 0
+
+
+def test_fake_feature_claim_is_rewritten():
+    # sim 12.12 billing_angry: «all I can do is flag it as urgent, which I did» — такой возможности нет
+    llm = ScriptLLM("I can't promise a time — all I can do is flag it as urgent, which I did.",
+                    "I can't promise a time; your callback request is in, and staff will call during office hours.")
+    agent = Agent(llm, now=lambda: datetime(2026, 12, 14, 10, 0))
+    assert agent.run("When will they call me?").corrections == 1
+
+
+def test_open_saturday_is_stated():
+    # «every other Saturday» сбивал модель: «can't confirm we're open today»
+    assert "This Saturday is an open Saturday." in db.clinic_status(datetime(2026, 12, 12, 4, 15))
+    assert "open Saturday" not in db.clinic_status(datetime(2026, 12, 14, 7, 0))  # понедельник
+
+
+def test_first_aid_not_repeated():
+    from agent import ensure_first_aid
+    assert ensure_first_aid("the knocked-out tooth can't wait", "Monday 8:30 is the earliest.",
+                            given_before=True) == "Monday 8:30 is the earliest."
+
+
+def test_first_aid_added_even_if_milk_was_only_next_to_a_tool_call():
+    # регрессия 12.12: «milk» было в тексте рядом с вызовом инструмента (пациент его не видит),
+    # а в итоговом ответе — нет; первая помощь не добавилась
+    class ToolThenText:
+        def __init__(self):
+            self.n = 0
+
+        def generate(self, messages, tools=None):
+            self.n += 1
+            if self.n == 1:
+                tc = type("TC", (), {"id": "t1", "function": type("F", (), {
+                    "name": "find_available_slots",
+                    "arguments": '{"service": "emergency", "date_from": "2026-12-11"}'})()})()
+                return Response(content="Keep it in milk. Let me check slots.", tool_calls=[tc],
+                                raw_message={"role": "assistant", "content": "Keep it in milk.",
+                                             "tool_calls": []})
+            return Response(content="The clinic is closed; call (512) 555-0199 now.",
+                            raw_message={"role": "assistant", "content": "closed"})
+    agent = Agent(ToolThenText(), now=lambda: datetime(2026, 12, 11, 15, 10))
+    turn = agent.run("my son just knocked his front tooth out at soccer!!")
+    assert turn.content.startswith("Keep the tooth moist in milk")

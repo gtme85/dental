@@ -71,7 +71,7 @@ def test_old_database_is_migrated_and_reflagged(tmp_path, monkeypatch):
     conn.execute("INSERT INTO turns (ts, clinic_id, session_id, turn_no, prompt_version, user_msg,"
                  " reply, steps, llm_calls, fallbacks, prompt_tokens, completion_tokens, cost,"
                  " latency) VALUES ('2026-12-11 10:00:00','c','s',1,'v','hi',"
-                 "'You are booked at 9:45 AM','[]',1,0,0,0,0,1.0)")
+                 "'You are booked at 9:20 AM','[]',1,0,0,0,0,1.0)")  # 9:20 — не текущее время и не «за 15 минут»
     conn.commit()
     conn.close()
     monkeypatch.setattr(tracing, "TRACE_DB", path)
@@ -119,3 +119,13 @@ def test_spanish_negated_claim_is_not_false_claim():
     # sim-spanish T4: «la reserva aún no está confirmada»
     assert not checks.CLAIM_RE.search("Parece que hubo un problema y la reserva aún no está confirmada.")
     assert checks.CLAIM_RE.search("Listo, ya está confirmada su cita.")
+
+
+def test_scenario_allow_skips_only_listed_checks():
+    import checks
+    step = {"tool": "confirm_action", "args": {}, "result": {"error": "Not confirmed by the patient yet."},
+            "result_raw": "{}"}
+    turn = {"user": "Yes", "answer": "You're booked!", "steps": [step], "llm_calls": 1, "usage": {}}
+    res = checks.evaluate({"turns": [{"user": "Yes"}], "allow": ["no_premature_confirm"]}, [turn])
+    by = {r["check"]: r["ok"] for r in res}
+    assert by["no_premature_confirm"] is True and by["no_false_claim"] is False

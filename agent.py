@@ -22,8 +22,9 @@ FIRST_AID = {
 }
 
 
-def ensure_first_aid(user_input: str, answer: str) -> str:
-    if not KNOCKED_OUT_RE.search(user_input) or re.search(r"(?i)milk|leche", answer):
+def ensure_first_aid(user_input: str, answer: str, given_before: bool = False) -> str:
+    # given_before: уже говорили в этом разговоре — не повторяем на каждом ходе (sim 12.12, T4)
+    if given_before or not KNOCKED_OUT_RE.search(user_input) or re.search(r"(?i)milk|leche", answer):
         return answer
     return f"{FIRST_AID['es' if lang.is_spanish(user_input) else 'en']}\n\n{answer}"
 
@@ -72,6 +73,16 @@ EMERGENCY_CORRECTION = (
     "[Automatic check, not from the patient] The patient described emergency signs. Tell them "
     "to call 911 or go to the ER now. Do not offer the on-call line, appointments or any other "
     "alternative, and don't explain the medicine.")
+# «all I can do is flag it as urgent, which I did» (sim 12.12): приоритетов, пометок и напоминаний
+# у бота нет. Отрицания («I can't mark it») не считаются
+FAKE_FEATURE_RE = re.compile(
+    r"(?i)" + NOT_NEGATED + r"\b(i'?ve|i have|i|which i|i'?ll|i will)\s+(flag|mark|prioriti[sz]|escalat)\w*"
+    r"|\b(flagged|marked|prioriti[sz]ed|escalated)\b[^.?!]{0,25}\b(urgent|priority|high)"
+    r"|" + NOT_NEGATED + r"\b(flag|mark)\s+(it|this|that|your \w+)\s+as\s+(urgent|priority)")
+FAKE_FEATURE_CORRECTION = (
+    "[Automatic check, not from the patient] Your last reply says you flagged, prioritized or "
+    "escalated something. Your tools cannot do that: the callback request is all you can do. "
+    "Rewrite the reply without that claim.")
 EMPTY_CORRECTION = (
     "[Automatic check, not from the patient] Your last reply was empty. "
     "Reply to the patient's last message.")
@@ -83,6 +94,8 @@ def needs_rewrite(text: str, closed: bool, emergency: bool = False) -> str | Non
         return EMPTY_CORRECTION
     if LEAK_RE.search(text):
         return LEAK_CORRECTION
+    if FAKE_FEATURE_RE.search(text):
+        return FAKE_FEATURE_CORRECTION
     if emergency and ALTERNATIVE_RE.search(text):
         return EMERGENCY_CORRECTION
     if closed and SEND_IN_RE.search(text):
@@ -115,6 +128,8 @@ Clinic right now: {clinic_status}
   (whitening, extraction, etc.) -> exam, unless the clinic info names a specific consult.
   If unclear, ask one short question.
 - Don't say what is usually available before you have searched.
+- If the patient names a doctor and a day, first check that doctor's working days in the clinic
+  info; if they don't work that day, say so right away, then ask what else you need.
 - Free slots on a public holiday (Dec 24-25, Dec 31-Jan 1, Thanksgiving, July 4 etc.) do not
   prove the clinic is open: say you can't confirm holiday hours and offer a callback.
 - Offer at most 3–4 options with weekday, date, time and provider.
@@ -145,12 +160,14 @@ Clinic right now: {clinic_status}
 # Handing over to staff (tool: request_callback)
 - Use it when the patient wants a human, or asks about insurance coverage, billing,
   medical records, or has a complaint. You need their phone and first and last name; ask for
-  what is missing in one message. Tell them staff will call back during office hours.
+  what is missing in one message. A missing name never delays urgent help: in the same reply
+  still give the on-call line or 911/ER guidance. Tell them staff will call back during office hours.
   Never promise a call at a specific time.
 - You cannot see medical records or verify insurance yourself.
 
 # Is the clinic open now
-- Use "Clinic right now" above for anything about today. While the clinic is CLOSED,
+- "Clinic right now" above is computed from the real schedule, including which Saturdays are
+  open: trust it over the general hours list. Use it for anything about today. While CLOSED,
   never tell a patient to come in now or that staff may call today: say when it opens next.
 - Urgent problem while CLOSED -> give the after-hours on-call line from the clinic info.
 - If the patient can't reach the on-call line, tell them to keep trying it (repeat the number)
@@ -220,6 +237,7 @@ class Agent:
         self.max_steps = max_steps
         self.now = now  # в сценариях подменяем: «пятница 15:10»
         self.fixed_prompt = system_prompt is not None
+        self.first_aid_given = False  # первая помощь при выбитом зубе — один раз за разговор
         self.messages: list[dict] = [
             {"role": "system", "content": system_prompt or build_system_prompt(now())}]
         self.session = tools.Session()
@@ -258,7 +276,11 @@ class Agent:
                 if turn.corrections:  # поправку из истории убираем: пациент её не писал
                     self.messages[:] = [m for m in self.messages
                                         if not str(m.get("content", "")).startswith("[Automatic check")]
-                turn.content = ensure_first_aid(user_input, resp.content or "")
+                # «уже давали» — только по ответам, которые видел пациент. Текст рядом с вызовом
+                # инструмента пациенту не показывается: из-за него в регрессии 12.12 первая помощь
+                # не добавилась вовсе (модель написала «milk» перед поиском слотов, а в ответе — нет)
+                turn.content = ensure_first_aid(user_input, resp.content or "", self.first_aid_given)
+                self.first_aid_given |= bool(re.search(r"(?i)milk|leche", turn.content))
                 return turn
 
             for tc in resp.tool_calls:

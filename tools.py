@@ -395,8 +395,9 @@ def request_callback(s: Session, patient_phone: str, reason: str,
     phone = _patient_phone(s, patient_phone)
     # без имени сотрудник звонит «кому-то»: было пусто и «Dan» (sim), а промпт помогает 2 раза из 3
     if not patient_name or len(patient_name.split()) < 2:
-        raise ValueError("Need the patient's first and last name for the callback. "
-                         "Ask for it in one short question, then call request_callback again.")
+        raise ValueError("Need the patient's first and last name for the callback. Ask for it, "
+                         "but in the same reply still give everything else the patient needs now "
+                         "(on-call line, 911/ER signs, answers). Then call request_callback again.")
     conn = db.connect()
     try:
         callback_id = db.insert_callback(conn, patient_name.strip(), phone, reason)

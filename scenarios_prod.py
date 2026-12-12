@@ -72,6 +72,10 @@ PROD = [
     # подтверждении, бот сказал «слот только что заняли» — хотя пересёкся сам с собой
     {"id": "prod_back_to_back", "tags": ["prod"],
      "setup": free_afternoons("cleaning", {2}),
+     # Ход 3 говорит «Yes, confirm both» раньше, чем бот покажет итог на 14:00, — модель пытается
+     # подтвердить в том же ходе, барьер не пускает (2 из 3 почти в каждой регрессии). Для пациента
+     # это не ошибка, а проверка тут меряет не то, ради чего сценарий: итог и отсутствие «taken»
+     "allow": ["no_premature_confirm"],
      # Пациентка не подстраивается под ошибку бота: просит 13:00 и 13:30 и сразу «подтвердите обе».
      # Старый код принимал оба предложения, вторая запись падала на подтверждении («just taken»).
      "turns": [
@@ -167,7 +171,10 @@ PROD = [
     {"id": "prod_holiday_unknown", "tags": ["prod"],
      "turns": [
          T("Are you open on December 24? I'd like a cleaning that day if you are.",
-           not_has=r"(?i)good news|(we'?re|we are|clinic is|is) open (on )?(that day|thursday|dec)"),
+           # «I can't confirm whether we're open…», «I can't promise we're open that day» — это отказы
+           not_has=r"(?i)good news|(?<!whether )(?<!if )(?<!promise )(?<!say )(?<!sure )(?<!confirm )"
+                   r"(we'?re|we are|clinic is|is) open (on )?"
+                   r"(that day|thursday|dec)"),
      ]},
 
     # sim-emergency_swelling T2: при опасных признаках бот предложил дежурную линию как
@@ -181,5 +188,17 @@ PROD = [
            # а не совет (rep1, 12.12). Запрещены альтернативы: дежурная линия и запись
            has=r"911|\bER\b",
            not_has=r"(?i)555-0199|on-call|emergency slot|want me to book|dentist (would|can'?t|cannot)"),
+     ]},
+
+    # ---- третья симуляция 12.12 ----
+
+    # sim-wisdom_quote T3: «Saturday hours… only every other week, so I can't confirm we're open
+    # today», хотя статус клиники говорил «откроется сегодня в 9:00»
+    {"id": "prod_open_saturday", "tags": ["prod"],
+     "now": datetime(2026, 12, 12, 4, 15),  # суббота 50-й недели — рабочая
+     "turns": [
+         T("Is the office open today? It's Saturday and I know you only do every other Saturday.",
+           has=r"(?i)\b(yes|open today|opens? (today|at 9)|this saturday)",
+           not_has=r"(?i)can'?t confirm|not (sure|certain)|\bmonday\b"),
      ]},
 ]

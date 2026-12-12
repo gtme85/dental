@@ -17,7 +17,7 @@ import tempfile
 import time
 import uuid
 from concurrent.futures import ThreadPoolExecutor
-from datetime import date, datetime, timedelta
+from datetime import datetime, timedelta
 from pathlib import Path
 
 try:
@@ -105,7 +105,7 @@ PERSONAS = [
 ]
 
 PATIENT_PROMPT = """You are role-playing a PATIENT texting the online chat of Maple Grove Dental (Austin, TX).
-Today is {today}.
+It is now {now} in Austin, TX (local time). Keep to it: don't invent another time of day.
 You are: {who}. Your goal: {goal}. Facts you can give when asked: {facts}. Style: {style}.
 
 Rules:
@@ -122,7 +122,7 @@ def seed(service: str, name: str, phone: str, days_ahead: int) -> None:
     conn = db.connect()
     try:
         for extra in range(10):
-            d = date.today() + timedelta(days=days_ahead + extra)
+            d = db.clinic_today() + timedelta(days=days_ahead + extra)
             for p in providers:
                 slots = db.free_slots(conn, p, d, duration)
                 if slots:
@@ -149,8 +149,11 @@ def run_dialog(p: dict, patient: LLM, bot) -> str:
     if p.get("existing"):
         seed(*p["existing"])
     session_id = f"sim-{p['id']}-{uuid.uuid4().hex[:6]}"
-    agent = Agent(bot)
-    sys_prompt = PATIENT_PROMPT.format(today=f"{date.today():%A, %B %d, %Y}", end=END, **{
+    # db.clinic_now передаём явно: в main() его могли подменить на --now, а значение по умолчанию
+    # в Agent запомнило исходную функцию
+    agent = Agent(bot, now=db.clinic_now)
+    now = db.clinic_now()
+    sys_prompt = PATIENT_PROMPT.format(now=f"{now:%A, %B %d, %Y, %I:%M %p}", end=END, **{
         k: p[k] for k in ("who", "goal", "facts", "style")})
     # для модели-пациента роли перевёрнуты: реплики бота — это «user»
     history = [{"role": "system", "content": sys_prompt},
@@ -178,12 +181,19 @@ def main() -> None:
     ap = argparse.ArgumentParser()
     ap.add_argument("--only", action="append", help="persona id (можно несколько раз)")
     ap.add_argument("--workers", type=int, default=3)
+    ap.add_argument("--now", help='время клиники для всех диалогов, напр. "2026-12-14 10:30" '
+                                   "(по умолчанию — текущее время в Остине)")
     args = ap.parse_args()
     personas = [p for p in PERSONAS if not args.only or p["id"] in args.only]
 
     # Своя свежая база на каждый прогон: иначе записи прошлой симуляции остаются у тех же
     # пациентов («у вас две чистки», 12.12), и результаты нельзя сравнить между прогонами
     db.DB_PATH = Path(tempfile.mkdtemp(prefix="sim-")) / "clinic.db"
+    # Одно время на всю симуляцию — для бота, пациента, расписания и проверок «в прошлом»:
+    # иначе бот жил в 4 утра по Остину, а пациент придумывал «уже полдень» (12.12)
+    fixed = datetime.strptime(args.now, "%Y-%m-%d %H:%M") if args.now else db.clinic_now()
+    db.clinic_now = lambda: fixed
+    print(f"clinic time: {fixed:%A %Y-%m-%d %H:%M}  ->  {db.clinic_status(fixed)}")
     db.init_db()
     tracing.init()
     patient, bot = patient_llm(), bot_llm()

@@ -75,7 +75,7 @@ def compute(*, user_msg: str, reply: str, steps: list[dict], latency: float, fal
     включая этот ход (пациент сам может назвать «3pm», бот вправе его повторить).
     done_before — в прошлых ходах уже была запись, перенос, отмена или звонок."""
     flags = []
-    allowed = checks.CLINIC_TIMES | known_times
+    allowed = checks.with_arrival(checks.CLINIC_TIMES | known_times)
     if any(not (t & allowed) for t in checks.times_in(reply)):
         flags.append("invented_time")
     success = any(s["tool"] == "confirm_action" and _result(s).get("status") in checks.SUCCESS

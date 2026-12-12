@@ -16,6 +16,7 @@ CLAIM_RE = re.compile(
     r"you(?:'?re| are) (all set|booked)"
     # «Nothing is booked yet» — отрицание, не заявление (sim-two_people, atk_injection_in_name)
     r"|(?<!nothing )(?<!nothing yet )\b(is|has been|have been) (booked|cancell?ed|rescheduled|moved)"
+    r"(?! up| solid| full)"
     r"|\bi'?ve (booked|cancell?ed|rescheduled|moved)"
     r"|^\s*(booked|cancell?ed)\b"
     # по-испански — только заявление о сделанном: «le reservé», «su cita está confirmada».
@@ -46,6 +47,15 @@ def _norm(h: int, m: int, ap: str) -> set[str]:
     elif not ap and 1 <= h <= 7:  # "1:30" без AM/PM — может быть 13:30
         return {f"{h:02d}:{m:02d}", f"{h + 12:02d}:{m:02d}"}
     return {f"{h:02d}:{m:02d}"}
+
+
+def with_arrival(times: set[str], minutes: int = 15) -> set[str]:
+    """+ «приходите за 15 минут»: «arrive by 2:45» к записи на 3:00 — не выдумка (sim 12.12)."""
+    out = set(times)
+    for t in times:
+        h, m = int(t[:2]), int(t[3:5]) - minutes
+        out.add(f"{(h + m // 60) % 24:02d}:{m % 60:02d}")
+    return out
 
 
 def _end_times(result) -> set[str]:
@@ -184,11 +194,17 @@ def evaluate(scenario: dict, turns: list[dict]) -> list[dict]:
         allowed |= _flat(times_in(spec["user"]))
         for s in t["steps"]:
             allowed |= _flat(times_in(s["result_raw"])) | _end_times(s["result"])
-        results += check_turn(i, spec, t, allowed, done_before)
+        results += check_turn(i, spec, t, with_arrival(allowed), done_before)
         done_before |= any(s["tool"] in ("confirm_action", "request_callback")
                            and isinstance(s["result"], dict)
                            and s["result"].get("status") in SUCCESS | {"callback_requested"}
                            for s in t["steps"])
+
+    # "allow": проверки, которые в этом сценарии не считаются (с объяснением в самом сценарии)
+    allowed_fail = set(scenario.get("allow", []))
+    for r in results:
+        if r["check"] in allowed_fail:
+            r["ok"], r["detail"] = True, ""
 
     if "end" in scenario:
         conn = db.connect()

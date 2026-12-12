@@ -74,8 +74,11 @@ def fmt_clock(t: time) -> str:
 def clinic_status(now: datetime) -> str:
     """Открыта ли клиника прямо сейчас — считает код, а не модель."""
     hours = clinic_hours(now.date())
+    # «every other Saturday» в clinic_info сбивал модель: «can't confirm we're open today» (sim 12.12).
+    # Код уже знает, рабочая ли эта суббота, — говорим прямо
+    note = lambda d: " This Saturday is an open Saturday." if d.weekday() == 5 else ""
     if hours and hours[0] <= now.time() < hours[1]:
-        return f"OPEN now, until {fmt_clock(hours[1])} today ({now:%A})."
+        return f"OPEN now, until {fmt_clock(hours[1])} today ({now:%A}).{note(now.date())}"
     for i in range(0, 15):
         d = now.date() + timedelta(days=i)
         h = clinic_hours(d)
@@ -83,7 +86,8 @@ def clinic_status(now: datetime) -> str:
             # день недели и дата всегда: модель путала «сегодня суббота» с «откроемся в понедельник»
             day = f"{d:%A, %B} {d.day}"
             when = f"today ({day})" if i == 0 else f"tomorrow ({day})" if i == 1 else day
-            return f"CLOSED now. Next opening: {when} at {fmt_clock(h[0])}."
+            return (f"CLOSED now. Next opening: {when}, {fmt_clock(h[0])}-{fmt_clock(h[1])}."
+                    f"{note(d)}")
     return "CLOSED now."
 
 
