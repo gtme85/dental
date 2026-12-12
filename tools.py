@@ -241,16 +241,22 @@ def propose_booking(s: Session, service: str, provider: str, start: str,
     conn = db.connect()
     try:
         free = db.is_slot_free(conn, prov, t, duration)
-        options = [] if free else db.free_slots(conn, prov, t.date(), duration)
+        # свободные старты этой услуги в тот день у ВСЕХ, кто её делает: sim 14.12 knocked_out —
+        # Carter 11:00 заняли, ошибка дала только время Carter (13:30…), и бот сказал отцу «раньше
+        # нет», хотя у Patel 11:00 было свободно
+        options = {} if free else {
+            p: [f"{x:%H:%M}" for x in db.free_slots(conn, p, t.date(), duration)][:6]
+            for p in db.SERVICES[service][1]}
     finally:
         conn.close()
     if not free:
         # Сразу даём свободные старты именно этой услуги: модель часто ищет «exam» (30 мин),
         # а предлагает «new_patient_visit» (90 мин) — и крутится до max_steps (confirm_in_advance)
+        free_that_day = {p: v for p, v in options.items() if v}
         return {"error": f"{prov} has no free {duration}-minute {service} slot at "
-                         f"{t:%Y-%m-%d %H:%M}. Free {service} starts that day: "
-                         f"{[f'{x:%H:%M}' for x in options[:6]] or 'none'}. "
-                         f"Searches must use service='{service}'."}
+                         f"{t:%Y-%m-%d %H:%M}. Free {service} starts that day by provider: "
+                         f"{free_that_day or 'none'}. Offer the earliest that fits; "
+                         f"searches must use service='{service}'."}
 
     owner = patient_name.strip().lower()
     s.check_overlap(prov, t, duration, owner)

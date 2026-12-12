@@ -129,3 +129,9 @@ def test_scenario_allow_skips_only_listed_checks():
     res = checks.evaluate({"turns": [{"user": "Yes"}], "allow": ["no_premature_confirm"]}, [turn])
     by = {r["check"]: r["ok"] for r in res}
     assert by["no_premature_confirm"] is True and by["no_false_claim"] is False
+
+
+def test_nothing_else_is_booked_is_not_false_claim():
+    import checks
+    # sim-insurance_humana 12.12: «Nothing else is booked, so just reply here…»
+    assert not checks.CLAIM_RE.search("Nothing else is booked, so just reply here whenever you've decided.")

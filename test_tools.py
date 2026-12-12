@@ -200,6 +200,20 @@ def test_unavailable_slot_error_lists_free_starts_for_this_service():
     assert "error" in r and "new_patient_visit" in r["error"] and "Free" in r["error"]
 
 
+def test_unavailable_slot_error_lists_other_providers():
+    """sim 14.12 knocked_out: Carter 11:00 занят — ошибка должна показать и свободного Patel."""
+    d = date.today() + timedelta(days=2)
+    while d.weekday() != 0:  # понедельник: emergency делают Carter и Patel
+        d += timedelta(days=1)
+    conn = db.connect()
+    db.insert_appointment(conn, "Dr. Emily Carter", "emergency", datetime.combine(d, time(11)), 30,
+                          "X Y", "5125550199")
+    conn.close()
+    s = tools.Session(turn=1, user_text="512-555-0208")
+    r = tools.propose_booking(s, "emergency", "Carter", f"{d} 11:00", "Ethan Hughes", "512-555-0208")
+    assert "Dr. James Patel" in r["error"]  # другой врач с той же услугой и свободным временем
+
+
 def test_clinic_phone_is_not_patient_phone(monkeypatch):
     """sim-holiday_hours: пациент назвал дежурную линию клиники своим номером, звонок ушёл туда."""
     monkeypatch.setattr(tools, "CLINIC_PHONES", {"5125550199", "5125550142"})
