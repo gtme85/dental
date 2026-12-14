@@ -295,3 +295,27 @@ def test_emergency_alternatives_stripped_if_model_insists():
            "If you'd rather have a dentist's advice, call (512) 555-0199 and keep trying it.")
     assert _drop_sentences(ans, ALTERNATIVE_RE.pattern) == \
         "With jaw swelling and fever, calling 911 now is the safest option."
+
+
+
+def test_closed_day_note():
+    """14.12 диалог 9: «this Sunday» → заметка «закрыто, сразу ищи ближайшие рабочие дни»."""
+    from datetime import date as d_
+    from agent import closed_day_note
+    today = d_(2026, 12, 14)  # понедельник; суббота 19-го — нерабочая, 26-го — рабочая
+    n = closed_day_note("can I come in this Sunday for a cleaning?", today)
+    assert "closed on Sunday, December 20" in n and "find_available_slots" in n
+    assert "Saturday, December 19 (a closed Saturday" in closed_day_note("Saturday?", today)
+    assert closed_day_note("Tuesday please", today) is None
+    assert "Sunday" in closed_day_note("¿el domingo?", today)
+
+
+
+def test_want_is_not_a_negation():
+    """14.12: «…Dr. Patel also sees patients on Fridays — want me to check…» — «want» не «n't»."""
+    from datetime import date as d_
+    from agent import ensure_off_day
+    q = "Can you book me with Dr. Carter on Friday, December 18 at 10am?"
+    ans = ("With Dr. Carter, the nearest options are Wednesday, December 16 at 8:30. If Friday works "
+           "better for you, Dr. Patel also sees patients on Fridays — want me to check his times instead?")
+    assert ensure_off_day(q, ans, d_(2026, 12, 14)).startswith("Dr. Emily Carter doesn't work on Fridays")

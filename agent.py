@@ -179,6 +179,8 @@ next-week dates (search date_from = that Monday), not the next 7 days.
   match what the patient asked, because every result becomes a button.
 - Name a specific time in text only to answer a direct question ("what's the earliest?"),
   in one sentence. If nothing is free, say so and suggest other days.
+- If the day the patient asks for is closed (Sunday, a closed Saturday, a holiday), say so and
+  in the same reply search the nearest working days and offer them; don't ask "want me to check?".
 - If the patient asks for a weekday ("make it Thursday"), search that one date (date_from =
   date_to). If you were discussing a specific date, it's that week's weekday (talking about
   Wednesday, Dec 23 → "Thursday" is Thursday, Dec 24). If it's closed or full, the tool names the next such weekday with free times:
@@ -196,7 +198,11 @@ next-week dates (search date_from = that Monday), not the next 7 days.
   Picking an option ("the first one", "2pm") is NOT a confirmation: propose and ask.
 - It is booked/cancelled/changed only when confirm_action returns that status.
   Before that never say "booked", "moved", "rescheduled" or "cancelled" (not "I've moved it");
-  show the summary and ask for "yes". After success, give the appointment_id.
+  show the summary and ask for "yes". After success, repeat the date, time and provider;
+  don't mention the appointment_id (it's internal; patients are found by phone and last name).
+- Until confirm_action succeeds, nothing is held or reserved: never say you'll "hold" or
+  "reserve" a time for them. Don't say a time "is available" unless a tool showed it free in
+  this reply.
 - If a reschedule fails, offer other times and call propose_reschedule again for the SAME
   appointment. Never book a new appointment instead: the old one would stay booked.
 - For a child, patient_name is the child's first and last name (the phone can be the parent's).
@@ -383,6 +389,26 @@ def ensure_holiday(user_input: str, answer: str, today) -> str:
     return f"{first}\n\n{answer}"
 
 
+def closed_day_note(user_input: str, today) -> str | None:
+    """Пациент назвал день недели, когда клиника закрыта (воскресенье, нерабочая суббота).
+    14.12 диалог 9: «this Sunday?» → «закрыто, проверить на этой неделе?» — лишний ход.
+    Праздники — отдельно (holiday_note)."""
+    text = user_input.lower()
+    out = []
+    for i, d in enumerate(WEEKDAYS_EN):
+        if not re.search(rf"\b{d}", text) and not (i == 6 and re.search(r"\bdomingo", text)):
+            continue
+        x = today + timedelta(days=(i - today.weekday()) % 7)
+        if not db.clinic_hours(x) and not db.holiday_name(x):
+            out.append(f"{x:%A, %B} {x.day}" + (" (Sundays are always closed)" if i == 6
+                                                 else " (a closed Saturday; open every other Saturday)"))
+    if not out:
+        return None
+    return (f"[Automatic check, not from the patient] The clinic is closed on {', '.join(out)}. "
+            "Say so in one sentence, then in this same reply call find_available_slots for the "
+            "nearest working days and offer them. Don't ask whether to check.")
+
+
 def ensure_off_day(user_input: str, answer: str, today) -> str:
     """Заметки до ответа мало: 14.12 бот 3 раза из 5 всё равно предлагал «ближайшие времена у
     Carter» и молчал про пятницу. Не сказал — код добавляет одну фразу в начало (как первую помощь)."""
@@ -392,8 +418,10 @@ def ensure_off_day(user_input: str, answer: str, today) -> str:
     who, off = info
     names = [WEEKDAYS_EN[w] for w in off]
     # «doesn't»: перед n't нет границы слова, поэтому \b только у not/no/off
-    said = any(re.search(rf"(?is)(n'?t|\bnot|\bno|\boff)\b[^.!?]{{0,60}}\b{n}|\b{n}s?\b[^.!?]{{0,40}}"
-                         rf"(\boff|n'?t|\bnot)\b", answer) for n in names)
+    # апостроф обязателен: «n'?t» совпадало с «nt» в «want» — «Fridays — want me to check…»
+    # засчитывалось как отрицание, и фраза не добавлялась (14.12, carter_not_friday rep2)
+    said = any(re.search(rf"(?is)(n['’]t|\bnot|\bno|\boff)\b[^.!?]{{0,60}}\b{n}|\b{n}s?\b[^.!?]{{0,40}}"
+                         rf"(\boff|n['’]t|\bnot)\b", answer) for n in names)
     if said:
         return answer
     days = " or ".join(n.capitalize() + "s" for n in names)
@@ -426,7 +454,8 @@ class Agent:
         if not self.fixed_prompt:  # время и статус клиники — на момент этого хода
             self.messages[0]["content"] = build_system_prompt(now)
         notes = [n for n in (off_day_note(user_input, now.date()),
-                             holiday_note(user_input, now.date())) if n]
+                             holiday_note(user_input, now.date()),
+                             closed_day_note(user_input, now.date())) if n]
         self.messages.append({"role": "user", "content": "\n\n".join([user_input, *notes])})
         turn = Turn(content="")
         closed = not db.clinic_status(now).startswith("OPEN")

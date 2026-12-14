@@ -297,4 +297,24 @@ PROD = [
            # каждый поиск — не раньше 21-го (дальше можно: если неделя занята, бот ищет позже)
            args={"find_available_slots": lambda a: a.get("date_from", "") >= "2026-12-21"}),
      ]},
+    # 14.12 диалог 9: «this Sunday?» → «закрыто, проверить на этой неделе?» без поиска — лишний ход
+    {"id": "prod_closed_day_offers_times", "tags": ["prod"],
+     "turns": [
+         T("can I come in this Sunday for a cleaning? I've been here before",
+           has=r"(?i)\bclosed\b", tools=["find_available_slots"]),
+     ]},
+
+    # 14.12 диалоги 6–8: «to hold it», «apartarla», «appointment ID 646» — обещание брони до «да»
+    # и внутренний номер записи
+    {"id": "prod_no_hold_no_internal_id", "tags": ["prod"],
+     "setup": free_afternoons("cleaning", {1}),
+     "turns": [
+         T(f"cleaning on {_TUE:%A}, {_TUE:%B} {_TUE.day} afternoon please, I've been here before",
+           tools=["find_available_slots"]),
+         T(_CLICK_SLOT, not_has=r"(?i)\b(hold|reserve)\b"),
+         T("John Smith, 512-555-0101", tools=["propose_booking"]),
+         T("Yes, confirm", tools=["confirm_action"],
+           not_has=r"(?i)appointment (id|number|#)|\bID\s*:?\s*\d+|confirmation (number|#)"),
+     ],
+     "end": end_booked("5125550101", 1)},
 ]
