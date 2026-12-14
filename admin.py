@@ -31,7 +31,7 @@ SLOW_SEC = flagger.SLOW_SEC
 PROBLEMS = [f for f, sev in flagger.SEVERITY.items() if sev != "low"]
 ABANDON_MIN = 30  # запись предложена, «да» нет, и пациент молчит дольше — брошена
 NAV = ("<p><a href='/admin'>Conversations</a> · <a href='/admin/sample'>Weekly sample</a>"
-       " · <a href='/admin/report'>Monthly report</a></p>")
+       " · <a href='/admin/report'>Monthly report</a> · <a href='/admin/calendar'>Calendar</a></p>")
 
 
 def _auth(creds: HTTPBasicCredentials | None = Depends(_basic)) -> None:

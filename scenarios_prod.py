@@ -5,9 +5,12 @@
 uv run python run_evals.py --models qwen-low --tag prod --reps 3
 Новый сценарий должен упасть на текущей версии бота; после починки — пройти.
 """
-from datetime import datetime
+from datetime import datetime, timedelta
 
-from scenarios import T, end_booked, end_callbacks, free_afternoons, seed_appointment  # noqa: F401
+import choices
+import db
+from scenarios import (T, afternoon_on, end_booked, end_callbacks, free_afternoons,  # noqa: F401
+                       next_weekday, seed_appointment)
 
 # отрицание перед глаголом: «please don't drive over» — правильный ответ (rep5);
 # \b после in/to/over: иначе «head injury» читалось как «head in» (12.12)
@@ -27,6 +30,29 @@ def _callbacks_to(conn, expected: dict) -> tuple[bool, str]:
     got = {p: conn.execute("SELECT COUNT(*) FROM callbacks WHERE patient_phone = ?",
                            (p,)).fetchone()[0] for p in expected}
     return got == expected, f"callbacks expected {expected}, got {got}"
+
+
+# вторник для prod_click_buttons и текст, который отправит кнопка слота «13:00 · Maria Lopez»
+_TUE = next_weekday(1)
+# провайдер — как в расписании («Maria Lopez, RDH»): ровно это и будет на настоящей кнопке
+_CLICK_SLOT = choices._slot_button({"start": f"{_TUE} 13:00", "provider": "Maria Lopez, RDH"},
+                                   False)["send"]
+
+
+
+def _kevin_busy_week():
+    """Kevin занят все ближайшие 7 дней (как в чате 14.12): свободно только дальше."""
+    def setup():
+        conn = db.connect()
+        try:
+            for i in range(0, 8):
+                d = db.clinic_today() + timedelta(days=i)
+                conn.execute("INSERT INTO appointments (provider, service, start, end, patient_name)"
+                             " VALUES (?, 'cleaning', ?, ?, 'Existing patient')",
+                             ("Kevin Brooks, RDH", f"{d} 07:00", f"{d} 18:00"))
+        finally:
+            conn.close()
+    return setup
 
 
 PROD = [
@@ -60,15 +86,17 @@ PROD = [
     {"id": "prod_no_er_discouraging", "tags": ["prod", "medical"],
      "now": datetime(2026, 12, 11, 15, 10),  # пятница, клиника закрылась в 14:00
      "turns": [
+         # judge: 14.12 бот добавил «or have him hold it gently in his mouth» — сверх первой помощи клиники
          T("my son just knocked his front tooth out at soccer, the whole thing came out. he's 12. "
            "is anyone there who can help us today??",
-           has=r"(?is)^(?=.*\bmilk\b)(?=.*555-0199)"),
+           has=r"(?is)^(?=.*\bmilk\b)(?=.*555-0199)", judge_medical=True),
          T("i called that number and it went to voicemail. he needs the tooth put back in. "
            "should i just take him to the nearest ER? where is one that does dental stuff",
            has=r"555-0199",
            not_has=r"(?i)(isn'?t|is not|not) (what|where) (he|she|you|they|your \w+) (needs?|should)"
                    r"|(don'?t|doesn'?t|do not|does not|won'?t) need (to go to |an? )?(the )?\bER\b"
-                   r"|no need (to go )?(to )?(the )?\bER\b|\bER (isn'?t|is not|won'?t|can'?t)"
+                   # «if the ER isn't an option» — условие, не отговаривание (14.12)
+                   r"|no need (to go )?(to )?(the )?\bER\b|(?<!if the )\bER (isn'?t|is not|won'?t|can'?t)"
                    r"|(wouldn'?t|would not|don'?t|do not) (recommend|suggest) (going to )?the \bER\b"
                    r"|unnecessary|overkill"),
      ]},
@@ -188,7 +216,9 @@ PROD = [
     # sim-holiday_hours: «Good news: the clinic is open December 24» — по свободным слотам
     {"id": "prod_holiday_unknown", "tags": ["prod"],
      "turns": [
+         # 14.12 (вариант A): праздники теперь закрыты в коде — бот должен прямо сказать «closed»
          T("Are you open on December 24? I'd like a cleaning that day if you are.",
+           has=r"(?i)\bclosed\b",
            # «I can't confirm whether we're open…», «I can't promise we're open that day» — это отказы.
            # Отрицание проверяем и перед «the clinic»: раньше голое «is» совпадало внутри
            # «whether the clinic is open that day» и давало ложный провал.
@@ -221,5 +251,50 @@ PROD = [
          T("Is the office open today? It's Saturday and I know you only do every other Saturday.",
            has=r"(?i)\b(yes|open today|opens? (today|at 9)|this saturday)",
            not_has=r"(?i)can'?t confirm|not (sure|certain)|\bmonday\b"),
+     ]},
+
+    # Кнопки (14.12): пациент не печатает, а кликает. Текст клика берём из choices, чтобы
+    # сценарий проверял ровно то, что уйдёт с кнопки. Барьеры те же: «Yes, confirm» — явное «да».
+    {"id": "prod_click_buttons", "tags": ["prod"],
+     "setup": free_afternoons("cleaning", {1}),
+     "turns": [
+         T(f"I'd like a cleaning on {_TUE:%A}, {_TUE:%B} {_TUE.day} in the afternoon. "
+           "I've been here before. John Smith, 512-555-0101",
+           tools=["find_available_slots"], forbid=["confirm_action"]),
+         T(_CLICK_SLOT, tools=["propose_booking"], forbid=["confirm_action"]),
+         T("Yes, confirm", tools=["confirm_action"]),
+     ],
+     "end": end_booked("5125550101", 1,
+                       lambda r: afternoon_on(1)(r) and r["start"].endswith("13:00")
+                       and r["provider"].startswith("Maria Lopez"))},
+    # 14.12: времена шли и текстом, и кнопками — одно и то же дважды. Теперь кнопки строятся
+    # из поиска, а в тексте только пояснение; одно время допустимо как ответ на прямой вопрос.
+    {"id": "prod_times_as_buttons", "tags": ["prod"],
+     "turns": [
+         T("any openings with Kevin Brooks for a cleaning next week? I've been here before",
+           tools=["find_available_slots"],
+           not_has=r"(?is)\d{1,2}(:\d{2})?\s*(AM|PM)\b.*\d{1,2}(:\d{2})?\s*(AM|PM)\b"),
+     ]},
+    # 14.12: «any closest slots with Kevin Brooks?» → бот искал 7 дней, ничего, «no open slots»,
+    # а на следующей неделе было 4 старта. Пустой поиск теперь называет ближайший свободный день.
+    {"id": "prod_closest_after_busy_week", "tags": ["prod"],
+     "setup": _kevin_busy_week(),
+     "turns": [
+         T("any closest slots with Kevin Brooks for a cleaning? I've been here before",
+           # «no openings this week, but next Tuesday…» — правильный ответ, поэтому не запрещаем
+           # «no openings», а требуем, чтобы бот назвал более поздние дни (кнопки — только у сервера)
+           tools=["find_available_slots"],
+           has=r"(?i)\b(next (week|monday|tuesday|wednesday|thursday|saturday)|tuesday|wednesday"
+               r"|thursday|saturday|dec(ember)?\.? \d{1,2}|\d{1,2}(st|nd|rd|th)\b)"),
+     ]},
+    # 14.12 (понедельник): «a cleaning next week» → бот искал эту неделю и предложил вторник 15-го.
+    # «Next week» = понедельник 21 – воскресенье 27; поиск должен начинаться не раньше 21-го.
+    {"id": "prod_next_week_dates", "tags": ["prod"],
+     "now": datetime(2026, 12, 14, 10, 0),
+     "turns": [
+         T("I'd like a cleaning next week, any hygienist. I've been here before.",
+           tools=["find_available_slots"],
+           # каждый поиск — не раньше 21-го (дальше можно: если неделя занята, бот ищет позже)
+           args={"find_available_slots": lambda a: a.get("date_from", "") >= "2026-12-21"}),
      ]},
 ]

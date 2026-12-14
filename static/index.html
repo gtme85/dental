@@ -32,6 +32,14 @@
   #chips button { border: 1px solid var(--line); background: #fff; color: var(--ink);
                   border-radius: 999px; padding: 6px 12px; font: inherit; font-size: 14px; cursor: pointer; }
   #chips button:hover { border-color: var(--brand); }
+  .choices { align-self: flex-start; display: flex; flex-wrap: wrap; gap: 6px; max-width: 85%; }
+  .choices button { border: 1px solid var(--brand); background: #fff; color: var(--brand);
+                    border-radius: 999px; padding: 6px 12px; font: inherit; font-size: 14px; cursor: pointer; }
+  .choices button:hover { background: var(--brand); color: var(--brand-ink); }
+  .choices button.primary { background: var(--brand); color: var(--brand-ink); }
+  .choices button.other { border-style: dashed; color: var(--muted); border-color: var(--muted); }
+  .choices button.other:hover { background: #fff; color: var(--ink); border-color: var(--ink); }
+  textarea:disabled { background: #f6f4ef; color: var(--muted); }
   form { display: flex; gap: 8px; padding: 12px 20px 16px; border-top: 1px solid var(--line); }
   textarea { flex: 1; resize: none; border: 1px solid var(--line); border-radius: 12px;
              padding: 10px 12px; font: inherit; max-height: 120px; }
@@ -51,8 +59,7 @@
     not real personal or health information. In an emergency, call 911.</p>
 
   <div id="log" aria-live="polite">
-    <div class="msg bot">Hi! I can help you book, move or cancel an appointment, or answer
-questions about prices, insurance and hours. What can I do for you?</div>
+    <div class="msg bot">Hi! I can help you book, move or cancel an appointment, or answer questions about prices, insurance and hours. What can I do for you?</div>
   </div>
 
   <div id="chips">
@@ -87,10 +94,59 @@ questions about prices, insurance and hours. What can I do for you?</div>
     return div;
   }
 
+  // кнопки под ответом бота: варианты времени или «Yes, confirm».
+  // Нажатие отправляет обычное сообщение — все проверки на сервере те же, что для текста
+  const PLACEHOLDER = "Type a message…";
+  let busy = false;      // ждём ответа сервера
+  let picking = false;   // показаны варианты времени: ввод закрыт до выбора или «Change / cancel»
+
+  function refreshInput() {
+    input.disabled = picking;
+    send.disabled = busy || picking;
+    input.placeholder = picking ? "Pick a time above, or tap “Change / cancel”" : PLACEHOLDER;
+  }
+
+  function addChoices(items) {
+    if (!items || !items.length) return;
+    const row = document.createElement("div");
+    row.className = "choices";
+    items.forEach((c, i) => {
+      const b = document.createElement("button");
+      b.type = "button";
+      b.textContent = c.label;
+      if (c.kind === "confirm" && i === 0) b.className = "primary";
+      b.addEventListener("click", () => { if (!busy) ask(c.send); });
+      row.appendChild(b);
+    });
+    if (items.some((c) => c.kind === "slot")) {
+      // ни одно время не подходит: убираем кнопки и снова даём писать, ничего не отправляя
+      const other = document.createElement("button");
+      other.type = "button";
+      other.className = "other";
+      other.textContent = "Change / cancel";
+      other.addEventListener("click", () => {
+        if (busy) return;
+        row.remove();
+        picking = false;
+        refreshInput();
+        input.placeholder = "Tell me what would work better…";
+        input.focus();
+      });
+      row.appendChild(other);
+      picking = true;
+    }
+    log.appendChild(row);
+    log.scrollTop = log.scrollHeight;
+  }
+
   async function ask(text) {
     chips.remove?.();
+    // старые кнопки больше не актуальны: ответ дан текстом или кликом
+    document.querySelectorAll(".choices").forEach((el) => el.remove());
+    picking = false;
     add(text, "msg me");
-    send.disabled = true;
+    busy = true;
+    refreshInput();
     const typing = add("typing…", "msg bot typing");
     try {
       const r = await fetch("/v1/chat", {
@@ -108,19 +164,21 @@ questions about prices, insurance and hours. What can I do for you?</div>
       sessionId = data.session_id;
       try { sessionStorage.setItem("session_id", sessionId); } catch (e) {}
       add(data.reply, "msg bot");
+      addChoices(data.choices);
     } catch (e) {
       typing.remove();
       add("Connection problem. Please try again or call (512) 555-0142.", "err");
     } finally {
-      send.disabled = false;
-      input.focus();
+      busy = false;
+      refreshInput();
+      if (!picking) input.focus();
     }
   }
 
   form.addEventListener("submit", (e) => {
     e.preventDefault();
     const text = input.value.trim();
-    if (!text || send.disabled) return;
+    if (!text || busy || picking) return;
     input.value = "";
     ask(text);
   });
@@ -128,7 +186,7 @@ questions about prices, insurance and hours. What can I do for you?</div>
     if (e.key === "Enter" && !e.shiftKey) { e.preventDefault(); form.requestSubmit(); }
   });
   chips.addEventListener("click", (e) => {
-    if (e.target.tagName === "BUTTON" && !send.disabled) ask(e.target.textContent);
+    if (e.target.tagName === "BUTTON" && !busy && !picking) ask(e.target.textContent);
   });
 </script>
 </body>

@@ -1,0 +1,179 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Schedule — Maple Grove Dental</title>
+<style>
+  :root { --ink: #1f2a24; --muted: #6b746e; --line: #e2ddd2; --brand: #2f5d4a;
+          --free: #d7ecdc; --booked: #f3c9bd; --lunch: #ece7da; --closed: #f4f2ec; --past: #e9e9e6; }
+  * { box-sizing: border-box; }
+  body { margin: 24px; font: 14px/1.45 system-ui, -apple-system, "Segoe UI", sans-serif;
+         color: var(--ink); background: #f7f5f0; }
+  h1 { font-size: 18px; margin: 0 0 4px; }
+  a { color: var(--brand); }
+  .nav { margin: 0 0 16px; }
+  .bar { display: flex; flex-wrap: wrap; gap: 12px; align-items: center; margin-bottom: 8px; }
+  select, button { font: inherit; padding: 4px 8px; }
+  .spec { color: var(--muted); margin: 0 0 12px; }
+  .legend { display: flex; flex-wrap: wrap; gap: 14px; font-size: 12px; color: var(--muted); margin-bottom: 12px; }
+  .legend span::before { content: ""; display: inline-block; width: 12px; height: 12px;
+                         border-radius: 3px; margin-right: 5px; vertical-align: -2px; background: var(--c); }
+  .legend .start::before { background: var(--free); outline: 2px solid var(--brand); outline-offset: -2px; }
+  .wrap { overflow-x: auto; background: #fff; border: 1px solid var(--line); border-radius: 8px; }
+  table { border-collapse: collapse; }
+  th, td { padding: 0; font-size: 12px; }
+  thead th { position: sticky; top: 0; background: #fff; color: var(--muted); font-weight: 600;
+             padding: 6px 2px; text-align: left; white-space: nowrap; }
+  tbody th { text-align: left; padding: 3px 10px 3px 8px; white-space: nowrap; font-weight: 500; }
+  tbody th small { color: var(--muted); font-weight: 400; }
+  td.c { width: 34px; height: 22px; border: 2px solid #fff; border-radius: 4px; }
+  td.free { background: var(--free); }
+  td.booked { background: var(--booked); }
+  td.lunch { background: var(--lunch); }
+  td.closed { background: var(--closed); }
+  td.past { background: var(--past); }
+  td.ok { box-shadow: inset 0 0 0 2px var(--brand); }
+  td.n { padding: 0 10px; text-align: right; color: var(--muted); white-space: nowrap; }
+  tr.today th { color: var(--brand); font-weight: 700; }
+  tr.off th { color: var(--muted); }
+  .err { color: #a3361d; }
+</style>
+</head>
+<body>
+<h1>Schedule</h1>
+<p class="nav"><a href="/admin">Conversations</a> · <a href="/admin/sample">Weekly sample</a> ·
+  <a href="/admin/report">Monthly report</a> · <b>Calendar</b></p>
+
+<div class="bar">
+  <label>Provider <select id="provider"></select></label>
+  <label>Service <select id="service"></select></label>
+  <button id="prev" type="button">‹</button>
+  <b id="month"></b>
+  <button id="next" type="button">›</button>
+</div>
+<h2 id="title" style="font-size:16px;margin:4px 0 2px"></h2>
+<p class="spec" id="spec"></p>
+<div class="legend">
+  <span style="--c:var(--free)">free</span>
+  <span class="start">the selected service can start here (what the bot can offer)</span>
+  <span style="--c:var(--booked)">booked</span>
+  <span style="--c:var(--lunch)">lunch</span>
+  <span style="--c:var(--past)">past</span>
+  <span style="--c:var(--closed)">clinic closed / provider off</span>
+</div>
+<div class="wrap"><table id="grid"></table></div>
+<p class="err" id="err"></p>
+
+<script>
+  const $ = (id) => document.getElementById(id);
+  const DAYS = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"];
+  let providers = [], month = null;
+
+  async function getJSON(url) {
+    const r = await fetch(url);
+    if (!r.ok) throw new Error((await r.json().catch(() => ({}))).detail || r.statusText);
+    return r.json();
+  }
+
+  function pretty(s) { return s.replace(/_/g, " "); }
+
+  function fillServices() {
+    const p = providers.find((x) => x.name === $("provider").value);
+    const keep = $("service").value;
+    $("service").innerHTML = "";
+    p.services.forEach((s) => {
+      const o = document.createElement("option");
+      o.value = s; o.textContent = `${pretty(s)} (${p.durations[s]} min)`;
+      $("service").appendChild(o);
+    });
+    if (p.services.includes(keep)) $("service").value = keep;
+    $("spec").textContent = `Does: ${p.services.map(pretty).join(", ")}. ` +
+      `Works: ${p.days.map((d) => DAYS[d]).join(", ")} (Saturdays only when the clinic is open).`;
+  }
+
+  async function load() {
+    $("err").textContent = "";
+    const q = new URLSearchParams({ provider: $("provider").value, service: $("service").value });
+    if (month) q.set("month", month);
+    let data;
+    try { data = await getJSON(`/admin/api/calendar?${q}`); }
+    catch (e) { $("err").textContent = e.message; return; }
+    month = data.month;
+    // выбор в адресе: после обновления страницы или по ссылке открывается тот же врач и месяц
+    const url = new URLSearchParams({ provider: data.provider, service: data.service || "", month });
+    history.replaceState(null, "", `?${url}`);
+    $("title").textContent = `${data.provider} — ${pretty(data.service || "")}`;
+    $("month").textContent = new Date(month + "-01T12:00").toLocaleString("en-US", { month: "long", year: "numeric" });
+
+    const today = data.now.slice(0, 10);
+    const grid = $("grid");
+    grid.innerHTML = "";
+    const head = document.createElement("tr");
+    head.innerHTML = "<th></th>";
+    data.days[0].cells.forEach((c) => {
+      const th = document.createElement("th");
+      th.textContent = c.time.endsWith(":00") ? String(+c.time.slice(0, 2)) : "";  // 8, 9, … 16
+      head.appendChild(th);
+    });
+    const thN = document.createElement("th");
+    thN.textContent = "starts";
+    thN.title = "How many start times the selected service has this day";
+    head.appendChild(thN);
+    const thead = document.createElement("thead"); thead.appendChild(head); grid.appendChild(thead);
+
+    const body = document.createElement("tbody");
+    data.days.forEach((d) => {
+      const tr = document.createElement("tr");
+      if (d.date === today) tr.className = "today";
+      if (!d.open || !d.works) tr.classList.add("off");
+      const th = document.createElement("th");
+      const note = d.holiday ? `closed · ${d.holiday}` : !d.open ? "closed" : !d.works ? "off" : d.hours;
+      th.innerHTML = `${d.weekday} ${+d.date.slice(8)} <small></small>`;
+      th.querySelector("small").textContent = note;
+      tr.appendChild(th);
+      d.cells.forEach((c) => {
+        const td = document.createElement("td");
+        td.className = `c ${c.status}` + (c.start_ok ? " ok" : "");
+        td.title = `${d.weekday} ${d.date} ${c.time} — ${c.status}` +
+          (c.service ? ` (${pretty(c.service)})` : "") + (c.start_ok ? " · can start here" : "");
+        tr.appendChild(td);
+      });
+      const n = document.createElement("td");
+      n.className = "n";
+      n.textContent = d.open && d.works ? d.fits : "";
+      tr.appendChild(n);
+      body.appendChild(tr);
+    });
+    grid.appendChild(body);
+  }
+
+  function shift(delta) {
+    const [y, m] = month.split("-").map(Number);
+    const d = new Date(y, m - 1 + delta, 1);
+    month = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, "0")}`;
+    load();
+  }
+
+  (async () => {
+    try { providers = await getJSON("/admin/api/providers"); }
+    catch (e) { $("err").textContent = e.message; return; }
+    providers.forEach((p) => {
+      const o = document.createElement("option");
+      o.value = p.name; o.textContent = p.name;
+      $("provider").appendChild(o);
+    });
+    const params = new URLSearchParams(location.search);
+    if (providers.some((p) => p.name === params.get("provider"))) $("provider").value = params.get("provider");
+    fillServices();
+    if (params.get("service")) $("service").value = params.get("service");
+    if (/^\d{4}-\d{2}$/.test(params.get("month") || "")) month = params.get("month");
+    $("provider").addEventListener("change", () => { fillServices(); load(); });
+    $("service").addEventListener("change", load);
+    $("prev").addEventListener("click", () => shift(-1));
+    $("next").addEventListener("click", () => shift(1));
+    load();
+  })();
+</script>
+</body>
+</html>

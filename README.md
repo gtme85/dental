@@ -123,13 +123,5 @@ A US clinic needs HIPAA compliance, an LLM provider that signs a BAA, and integr
 practice-management system instead of the demo SQLite schedule.
 
 
----------------------------------------------------------------------------------------
-## Структура
-Зачем такое разделение: 
-    llm.py разговаривает с API, 
-    agent.py хранит историю и в будущем будет управлять тулами, а 
-    main.py — только интерфейс. 
-На этапе 5 main.py заменим на FastAPI, а agent.py и llm.py останутся как есть.
 
-----------------------------------------------------------------------------------------
 

@@ -145,3 +145,16 @@ def test_slot_end_time_is_not_invented():
     f = tracing._flags([], "how long is it?", "It would run until about 10:00.", json.dumps(steps), steps,
                        1.0, 0, None, datetime(2026, 12, 11, 15, 10))
     assert "invented_time" not in f
+
+
+
+def test_before_anything_is_booked_is_not_a_claim():
+    import checks
+    assert not checks.CLAIM_RE.search("Shall I book it? (I do need your yes before anything is booked.)")
+    assert checks.CLAIM_RE.search("Your cleaning is booked for Tuesday.")
+
+
+
+def test_booked_through_this_week_is_not_a_claim():
+    import checks
+    assert not checks.CLAIM_RE.search("Kevin Brooks is booked through this week, but he has openings Tuesday.")

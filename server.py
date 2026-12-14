@@ -31,6 +31,8 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel, Field
 
 import admin
+import calendar_view
+import choices
 import db
 import tracing
 from agent import Agent
@@ -55,6 +57,7 @@ FALLBACK_REPLY = ("Sorry, I'm having trouble right now. "
 log = logging.getLogger("server")
 app = FastAPI(title="Maple Grove Dental assistant")
 app.include_router(admin.router)  # /admin: просмотр трейсов, только с ADMIN_PASSWORD
+app.include_router(calendar_view.router)  # /admin/calendar: расписание, тот же пароль
 llm = FallbackLLM(
     primary=LLM(MODEL, reasoning=REASONING, timeout=PRIMARY_TIMEOUT, max_retries=0),
     fallback=LLM(FALLBACK_MODEL, reasoning=FALLBACK_REASONING, timeout=20, max_retries=1),
@@ -120,9 +123,16 @@ class ChatIn(BaseModel):
     message: str = Field(min_length=1, max_length=MAX_MESSAGE_LEN)
 
 
+class Choice(BaseModel):
+    label: str   # текст на кнопке
+    send: str    # что уйдёт от имени пациента при нажатии
+    kind: str = ""  # "slot" — время (поле ввода блокируется до выбора), "confirm" — да/нет
+
+
 class ChatOut(BaseModel):
     session_id: str
     reply: str
+    choices: list[Choice] = []  # варианты времени или «Yes, confirm»; строит код, не модель
 
 
 INDEX_HTML = Path(__file__).parent / "static" / "index.html"
@@ -151,10 +161,16 @@ def chat(req: ChatIn, request: Request) -> ChatOut:
     if not s["lock"].acquire(blocking=False):
         raise HTTPException(429, "Please wait for the previous reply.")
     message = req.message.strip()
-    turn, error = None, None
+    turn, error, buttons = None, None, []
     t0 = time.perf_counter()
     try:
-        turn = s["agent"].run(message)
+        # клик по уже занятому времени: агент узнаёт об этом до ответа, а не после имени и телефона
+        note = None
+        try:
+            note = choices.taken_pick(message, s.setdefault("slots", {}))
+        except Exception:
+            log.exception("taken_pick failed, session=%s", session_id)
+        turn = s["agent"].run(f"{message}\n\n{note}" if note else message)
         _add_spend(turn.usage.cost)
         reply = turn.content
     except Exception as e:
@@ -162,6 +178,11 @@ def chat(req: ChatIn, request: Request) -> ChatOut:
         error, reply = type(e).__name__, FALLBACK_REPLY
     finally:
         s["lock"].release()
+    if turn is not None and error is None:
+        try:  # кнопки — удобство: их ошибка не должна ломать ответ
+            buttons = choices.build(turn.steps, reply, s.setdefault("slots", {}), message)
+        except Exception:
+            log.exception("choices failed, session=%s", session_id)
     tracing.record(session_id=session_id, ip=ip, user_msg=message, turn=turn, reply=reply,
                    turn_no=s["agent"].session.turn, latency=time.perf_counter() - t0, error=error)
-    return ChatOut(session_id=session_id, reply=reply)
+    return ChatOut(session_id=session_id, reply=reply, choices=buttons)

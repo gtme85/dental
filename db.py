@@ -56,7 +56,33 @@ SERVICES = {
 LUNCH = (time(12), time(13))
 
 
+# Праздники — клиника закрыта (вариант A, 14.12): раньше код считал 25 декабря обычной пятницей,
+# и бот давал кнопки на Рождество, тут же говоря «не могу подтвердить часы в праздник».
+FIXED_HOLIDAYS = {(1, 1): "New Year's Day", (7, 4): "Independence Day", (12, 24): "Christmas Eve",
+                  (12, 25): "Christmas Day", (12, 31): "New Year's Eve"}
+
+
+def holiday_name(d: date) -> str | None:
+    if (d.month, d.day) in FIXED_HOLIDAYS:
+        return FIXED_HOLIDAYS[(d.month, d.day)]
+    if d.month == 11 and d.weekday() == 3 and 22 <= d.day <= 28:  # 4-й четверг ноября
+        return "Thanksgiving"
+    return None
+
+
+def upcoming_holidays(today: date, days: int = 45) -> str:
+    """«Thursday, December 24 (Christmas Eve), …» — для промпта: на что клиника закрыта."""
+    out = []
+    for i in range(days + 1):
+        d = today + timedelta(days=i)
+        if holiday_name(d):
+            out.append(f"{d:%A, %B} {d.day} ({holiday_name(d)})")
+    return ", ".join(out) or "none in the next 6 weeks"
+
+
 def clinic_hours(d: date) -> tuple[time, time] | None:
+    if holiday_name(d):
+        return None
     wd = d.weekday()
     if wd <= 3:
         return time(8), time(17)
@@ -77,6 +103,11 @@ def clinic_status(now: datetime) -> str:
     # «every other Saturday» в clinic_info сбивал модель: «can't confirm we're open today» (sim 12.12).
     # Код уже знает, рабочая ли эта суббота, — говорим прямо
     note = lambda d: " This Saturday is an open Saturday." if d.weekday() == 5 else ""
+    holiday = holiday_name(now.date())
+    if holiday:
+        note_today = f" Today is {holiday}: the clinic is closed all day."
+    else:
+        note_today = ""
     if hours and hours[0] <= now.time() < hours[1]:
         return f"OPEN now, until {fmt_clock(hours[1])} today ({now:%A}).{note(now.date())}"
     for i in range(0, 15):
@@ -86,9 +117,9 @@ def clinic_status(now: datetime) -> str:
             # день недели и дата всегда: модель путала «сегодня суббота» с «откроемся в понедельник»
             day = f"{d:%A, %B} {d.day}"
             when = f"today ({day})" if i == 0 else f"tomorrow ({day})" if i == 1 else day
-            return (f"CLOSED now. Next opening: {when}, {fmt_clock(h[0])}-{fmt_clock(h[1])}."
+            return (f"CLOSED now.{note_today} Next opening: {when}, {fmt_clock(h[0])}-{fmt_clock(h[1])}."
                     f"{note(d)}")
-    return "CLOSED now."
+    return f"CLOSED now.{note_today}"
 
 
 def connect() -> sqlite3.Connection:

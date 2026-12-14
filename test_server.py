@@ -127,4 +127,5 @@ def test_failed_turn_is_traced(monkeypatch):
 def test_mask_tool_results():
     assert tracing.mask('{"patient_phone": "5125550101"}') == '{"patient_phone": "***-***-0101"}'
     assert tracing.mask("2026-12-15 14:00") == "2026-12-15 14:00"  # даты не трогаем
+    assert tracing.mask("my cell 674-485-98-98") == "my cell ***-***-9898"
     assert tracing.mask("call (512) 555-0142") == "call (512) 555-0142"  # номер клиники публичный

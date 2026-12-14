@@ -107,7 +107,19 @@ def _phone(raw: str) -> str:
     return digits
 
 
-PHONE_RE = re.compile(r"(?:\+?1[\s.-]?)?\(?\d{3}\)?[\s.-]?\d{3}[\s.-]?\d{4}")
+# 10 цифр США с любыми привычными разделителями: 512-555-0101, (512) 555 0101, +1 512.555.0101,
+# и 674-485-98-98 (группы 2-2, так пишут многие иммигранты; 14.12 номер не принимался и в трейсах
+# не маскировался). Границы (?<!\d)/(?!\d): даты вида 2026-12-15 13:00 за телефон не считаются.
+DAY_NAMES = ["Mon", "Tue", "Wed", "Thu", "Fri", "Sat", "Sun"]
+
+
+def phone_display(digits: str) -> str:
+    """6744859898 -> (674) 485-9898"""
+    return f"({digits[:3]}) {digits[3:6]}-{digits[6:]}"
+
+
+PHONE_RE = re.compile(r"(?<!\d)(?:\+?1[\s.-]?)?\(?\d{3}\)?[\s.-]?\d{3}[\s.-]?"
+                      r"(?:\d{4}|\d{2}[\s.-]?\d{2})(?!\d)")
 
 # Номера самой клиники (основной, дежурный) — все телефоны из clinic_info.md.
 # Пациент может по ошибке назвать их своими (sim-holiday_hours: звонок заказан на дежурную линию).
@@ -200,19 +212,47 @@ def find_available_slots(s: Session, service: str, date_from: str, date_to: str 
     t_from = time.fromisoformat(time_from) if time_from else None
     t_to = time.fromisoformat(time_to) if time_to else None
 
-    slots = []
+    def day_slots(conn, d: date) -> list[dict]:
+        out = []
+        for p in allowed:
+            for t in db.free_slots(conn, p, d, duration):
+                if t_from and t.time() < t_from:
+                    continue
+                if t_to and t.time() > t_to:
+                    continue
+                out.append({"provider": p, "start": f"{t:{db.FMT}}", "weekday": f"{t:%A}"})
+        return out
+
+    slots, next_free, next_same = [], None, None
     conn = db.connect()
     try:
         d = d0
         while d <= d1:
-            for p in allowed:
-                for t in db.free_slots(conn, p, d, duration):
-                    if t_from and t.time() < t_from:
-                        continue
-                    if t_to and t.time() > t_to:
-                        continue
-                    slots.append({"provider": p, "start": f"{t:{db.FMT}}", "weekday": f"{t:%A}"})
+            slots += day_slots(conn, d)
             d += timedelta(days=1)
+        # Пусто → код сам ищет ближайший свободный день дальше (до 60 дней). 14.12: «closest slots
+        # with Kevin» — бот искал 7 дней, ничего, и сказал «нет слотов», а через неделю их было 4.
+        if not slots:
+            d = d1 + timedelta(days=1)
+            while d <= d1 + timedelta(days=60) and next_free is None:
+                found = day_slots(conn, d)
+                next_free = found[0]["start"] if found else None
+                d += timedelta(days=1)
+        # Просили один день (обычно «в четверг»), а он пустой → ещё и ближайший такой же день недели
+        # со свободным временем. 14.12: «make it Thursday» → 24-е и 31-е — праздники, бот запутался
+        # («a couple of Thursdays-worth of options like Wednesday Dec 30») вместо «четверг 7 января».
+        # 14.12 (2): с одной подсказкой бот всё равно не искал 7 января, а спрашивал «проверить
+        # четверги в январе?». Поэтому слоты того дня отдаём сразу — бот их предлагает, будут кнопки.
+        # Только для дня в будущем и не для срочного приёма: «сегодня/завтра» и emergency — это
+        # «как можно скорее», а не «именно в четверг» (14.12: knocked_out искал emergency на сегодня,
+        # получил слоты через неделю и забыл дежурную линию).
+        if not slots and d0 == d1 and d0 > today + timedelta(days=1) and service != "emergency":
+            d = d0 + timedelta(days=7)
+            while d <= d0 + timedelta(days=63) and next_same is None:
+                found = day_slots(conn, d)
+                if found:
+                    next_same, slots = d, found
+                d += timedelta(days=7)
     finally:
         conn.close()
 
@@ -229,8 +269,19 @@ def find_available_slots(s: Session, service: str, date_from: str, date_to: str 
 
     # Список урезан, а бот принимал конец списка за конец свободных мест
     # (sim-cancel_late: «nothing after the 16th — the clinic winds down for the holidays»).
-    if not picked:
-        note = "No free slots in this range."
+    if next_same:
+        alt = (f" The earliest free time on any day is {next_free} "
+               f"({date.fromisoformat(next_free[:10]):%A}), if the patient prefers sooner."
+               if next_free and next_free[:10] < f"{next_same}" else "")
+        note = (f"{d0} ({d0:%A}) has no free times. These slots are for the next {d0:%A} with free "
+                f"times, {next_same} ({next_same:%B} {next_same.day}): offer them.{alt}")
+    elif not picked and next_free:
+        nd = next_free[:10]
+        note = (f"No free slots in this range, but there are later: the next free start is "
+                f"{next_free} ({date.fromisoformat(nd):%A}). Never say there are no openings: "
+                f"search again with date_from {nd} and offer those.")
+    elif not picked:
+        note = "No free slots in this range or in the 60 days after it."
     else:
         last = picked[-1]["start"][:10]
         later = [x["start"][:10] for x in slots if x["start"][:10] > last]
@@ -244,6 +295,30 @@ def find_available_slots(s: Session, service: str, date_from: str, date_to: str 
                     "Search a single day to see them.")
         else:
             note = None
+
+    # Врач не работает в запрошенный день — фактом от кода. 14.12 carter_not_friday: «Dr. Carter
+    # в пятницу 18-го в 10?» → бот предложил другие дни, не сказав, что по пятницам её нет.
+    # 14.12 (2): бот искал «с четверга 17-го на неделю», а не пятницу — подсказка для коротких
+    # диапазонов не включилась. Теперь для любого диапазона, но условно: «если пациент просил этот день».
+    # Только короткие диапазоны: на неделе подсказка «не работает в пятницу и понедельник» —
+    # шум (14.12). Случай «врач + день из сообщения пациента» закрывает agent.off_day_*.
+    if provider and len(allowed) == 1 and (d1 - d0).days <= 2:
+        who = allowed[0]
+        off = [x for x in (d0 + timedelta(days=i) for i in range((d1 - d0).days + 1))
+               if db.clinic_hours(x) and x.weekday() not in db.PROVIDER_DAYS[who]]
+        if off:
+            works = ", ".join(DAY_NAMES[w] for w in sorted(db.PROVIDER_DAYS[who]))
+            note = (f"{who} does not work on {', '.join(f'{x:%A, %B} {x.day}' for x in off)} "
+                    f"(works {works}). If the patient asked for one of these days, tell them this "
+                    f"plainly first. " + (note or ""))
+
+    # Праздники в запрошенных датах — фактом от кода. 14.12: «Are you open on December 24?» —
+    # бот молча предложил 26-е, не сказав, что 24-го клиника закрыта.
+    closed = [f"{x} ({x:%A}, {db.holiday_name(x)})" for x in
+              (d0 + timedelta(days=i) for i in range((d1 - d0).days + 1)) if db.holiday_name(x)]
+    if closed:
+        note = (f"The clinic is CLOSED on {', '.join(closed)}: tell the patient this plainly first. "
+                + (note or ""))
 
     return {
         "service": service,
@@ -291,9 +366,12 @@ def propose_booking(s: Session, service: str, provider: str, start: str,
     params = {"service": service, "provider": prov, "start": f"{t:{db.FMT}}",
               "patient_name": patient_name.strip(), "patient_phone": phone}
     action_id = s.add_pending("book", params, owner)
+    # Телефон уже проверен кодом (10 цифр США). В сводке — в обычном виде: на сырых
+    # «6744859898» модель сама пересчитывала цифры и спрашивала «в номере 8 цифр, верно?» (14.12)
+    summary = {**params, "patient_phone": phone_display(phone), "phone_checked": True,
+               "weekday": f"{t:%A}", "duration_min": duration}
     return {"action_id": action_id, "status": "awaiting_patient_confirmation",
-            "summary": {**params, "weekday": f"{t:%A}", "duration_min": duration},
-            "next_step": CONFIRM_HINT}
+            "summary": summary, "next_step": CONFIRM_HINT}
 
 
 def find_my_appointments(s: Session, patient_phone: str, last_name: str) -> dict:

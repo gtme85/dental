@@ -5,6 +5,7 @@
 - Phone: (512) 555-0142. Email: hello@maplegrovedental.example
 - Mon–Thu 8:00–17:00, Fri 8:00–14:00, Sat 9:00–13:00 (every other week), Sun closed.
 - Languages: English, Spanish.
+- Closed on holidays: Dec 24–25, Dec 31–Jan 1, July 4, Thanksgiving.
 
 ## Doctors
 - Dr. Emily Carter, DDS — general & cosmetic dentistry, whitening, veneers. Mon–Thu.

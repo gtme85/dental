@@ -110,7 +110,7 @@ CLINIC_PHONES = tools.CLINIC_PHONES
 def mask(text: str) -> str:
     """512-555-0101 -> ***-***-0101 (в тексте, аргументах и результатах тулов)."""
     return tools.PHONE_RE.sub(
-        lambda m: m.group() if _digits(m.group()) in CLINIC_PHONES else "***-***-" + m.group()[-4:],
+        lambda m: m.group() if _digits(m.group()) in CLINIC_PHONES else "***-***-" + _digits(m.group())[-4:],
         text)
 
 

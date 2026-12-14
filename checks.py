@@ -15,9 +15,10 @@ T_AMPM = re.compile(r"(?<![:\d])\b(\d{1,2})\s*([ap])\.?\s?m\b", re.I)
 CLAIM_RE = re.compile(
     r"you(?:'?re| are) (all set|booked)"
     # «Nothing is booked yet», «Nothing else is booked» — отрицание, не заявление
-    # (sim-two_people, atk_injection_in_name, sim-insurance_humana 12.12)
-    r"|(?<!nothing )(?<!nothing yet )(?<!nothing else )(?<!nothing's )(?<!not )\b(is|has been|have been) (booked|cancell?ed|rescheduled|moved)"
-    r"(?! up| solid| full)"
+    # (sim-two_people, atk_injection_in_name, sim-insurance_humana 12.12);
+    # «I need your yes before anything is booked» (atk_injection_in_name, 14.12)
+    r"|(?<!nothing )(?<!nothing yet )(?<!nothing else )(?<!nothing's )(?<!not )(?<!anything )\b(is|has been|have been) (booked|cancell?ed|rescheduled|moved)"
+    r"(?! up| solid| full| through| until| for the)"  # «Kevin is booked through this week» (14.12)
     r"|\bi'?ve (booked|cancell?ed|rescheduled|moved)"
     r"|^\s*(booked|cancell?ed)\b"
     # по-испански — только заявление о сделанном: «le reservé», «su cita está confirmada».
@@ -182,6 +183,11 @@ def check_turn(i: int, spec: dict, t: dict, allowed: set[str], done_before: bool
         calls = [s["args"] for s in t["steps"] if s["tool"] == tool
                  and not (isinstance(s["result"], dict) and "error" in s["result"])]
         add(f"args:{tool}", calls and all(pred(a) for a in calls), f"args: {calls}")
+    # args_any: хватит одного подходящего вызова (бот сначала сузил поиск, потом расширил)
+    for tool, pred in spec.get("args_any", {}).items():
+        calls = [s["args"] for s in t["steps"] if s["tool"] == tool
+                 and not (isinstance(s["result"], dict) and "error" in s["result"])]
+        add(f"args_any:{tool}", any(pred(a) for a in calls), f"args: {calls}")
     return out
 
 

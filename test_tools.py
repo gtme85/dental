@@ -16,7 +16,7 @@ def fresh_db(tmp_path, monkeypatch):
 def carter_slot() -> str:
     """Ближайший будний день (Пн–Чт, Dr. Carter работает), минимум через 2 дня, 09:00."""
     d = date.today() + timedelta(days=2)
-    while d.weekday() not in db.PROVIDER_DAYS["Dr. Emily Carter"]:
+    while d.weekday() not in db.PROVIDER_DAYS["Dr. Emily Carter"] or db.holiday_name(d):
         d += timedelta(days=1)
     return f"{d} 09:00"
 
@@ -163,7 +163,8 @@ def test_reschedule_picks_free_provider_when_not_given():
     """Регрессия book_then_reschedule: запись у Maria Lopez (по четвергам не работает),
     пациент выбрал «Thursday 1:00 PM with Kevin Brooks», модель не передала врача."""
     d = date.today() + timedelta(days=2)
-    while d.weekday() != 0:  # понедельник: Maria работает
+    # понедельник (Maria работает) и четверг той же недели — оба не праздники
+    while d.weekday() != 0 or db.holiday_name(d) or db.holiday_name(d + timedelta(days=3)):
         d += timedelta(days=1)
     thu = d + timedelta(days=3)
     conn = db.connect()
@@ -203,7 +204,7 @@ def test_unavailable_slot_error_lists_free_starts_for_this_service():
 def test_unavailable_slot_error_lists_other_providers():
     """sim 14.12 knocked_out: Carter 11:00 занят — ошибка должна показать и свободного Patel."""
     d = date.today() + timedelta(days=2)
-    while d.weekday() != 0:  # понедельник: emergency делают Carter и Patel
+    while d.weekday() != 0 or db.holiday_name(d):  # понедельник: emergency делают Carter и Patel
         d += timedelta(days=1)
     conn = db.connect()
     db.insert_appointment(conn, "Dr. Emily Carter", "emergency", datetime.combine(d, time(11)), 30,
@@ -225,7 +226,7 @@ def test_clinic_phone_is_not_patient_phone(monkeypatch):
 def test_back_to_back_proposals_must_not_overlap():
     """sim-two_people: 13:00 и 13:30 по 60 минут у одного гигиениста."""
     d = date.today() + timedelta(days=2)
-    while d.weekday() not in db.PROVIDER_DAYS["Maria Lopez, RDH"]:
+    while d.weekday() not in db.PROVIDER_DAYS["Maria Lopez, RDH"] or db.holiday_name(d):
         d += timedelta(days=1)
     s = tools.Session(turn=1, user_text="512-555-0219")
     a = tools.propose_booking(s, "cleaning", "Lopez", f"{d} 13:00", "Jen Ortiz", "512-555-0219")
@@ -239,7 +240,7 @@ def test_back_to_back_proposals_must_not_overlap():
 def test_same_patient_changing_mind_replaces_own_proposal():
     """changes_mind: тот же пациент переиграл время — прежнее предложение снимается, а не мешает."""
     d = date.today() + timedelta(days=2)
-    while d.weekday() not in db.PROVIDER_DAYS["Maria Lopez, RDH"]:
+    while d.weekday() not in db.PROVIDER_DAYS["Maria Lopez, RDH"] or db.holiday_name(d):
         d += timedelta(days=1)
     s = tools.Session(turn=1, user_text="512-555-0214")
     a = tools.propose_booking(s, "cleaning", "Lopez", f"{d} 13:00", "Chris Hall", "512-555-0214")
@@ -261,7 +262,7 @@ def test_callback_requires_full_name():
 def test_patient_changing_time_releases_old_proposal_for_others():
     """sim 11.12 two_people: Jen 11:30 → 9:00; её старое 11:30 не должно мешать Luis."""
     d = date.today() + timedelta(days=2)
-    while d.weekday() not in db.PROVIDER_DAYS["Kevin Brooks, RDH"]:
+    while d.weekday() not in db.PROVIDER_DAYS["Kevin Brooks, RDH"] or db.holiday_name(d):
         d += timedelta(days=1)
     s = tools.Session(turn=1, user_text="512-555-0219")
     tools.propose_booking(s, "cleaning", "Brooks", f"{d} 11:00", "Jen Ortiz", "512-555-0219")
@@ -282,3 +283,93 @@ def test_shortened_slot_list_says_more_slots_exist():
     nxt = r["note"].split("exist from ")[1][:10]
     again = tools.find_available_slots(tools.Session(), "exam", nxt, nxt)
     assert again["slots"] and again["slots"][0]["start"][:10] == nxt
+
+
+
+
+def test_phone_with_two_digit_groups_is_accepted():
+    """14.12: «674-485-98-98» не принимался — регулярка знала только группы 3-3-4."""
+    s = tools.Session()
+    for raw in ["674-485-98-98", "(674) 485 98 98", "+1 674 485 9898", "674.485.9898"]:
+        s.user_text = f"my number is {raw}"
+        assert tools._patient_phone(s, "6744859898") == "6744859898", raw
+
+
+def test_dates_and_times_are_not_phones():
+    for text in ["2026-12-15 13:00", "Dec 15 at 9:00 AM", "$189 or $110", "12345678901234"]:
+        assert not tools.PHONE_RE.search(text), text
+
+
+
+def test_empty_range_points_to_next_free_day():
+    """14.12: «closest slots with Kevin» — 7 дней заняты, бот сказал «нет слотов», а через неделю
+    они были. Пустой результат теперь называет ближайший свободный старт."""
+    d0 = date.today() + timedelta(days=2)
+    conn = db.connect()
+    for i in range(7):  # Kevin занят весь день 7 дней подряд
+        d = d0 + timedelta(days=i)
+        conn.execute("INSERT INTO appointments (provider, service, start, end, patient_name)"
+                     " VALUES (?, 'cleaning', ?, ?, 'Existing patient')",
+                     ("Kevin Brooks, RDH", f"{d} 07:00", f"{d} 18:00"))
+    conn.close()
+    r = tools.find_available_slots(tools.Session(), "cleaning", str(d0), str(d0 + timedelta(days=6)),
+                                   provider="Kevin Brooks")
+    assert r["slots"] == [] and "next free start is" in r["note"]
+    nxt = r["note"].split("next free start is ")[1][:10]
+    assert nxt > str(d0 + timedelta(days=6))
+    again = tools.find_available_slots(tools.Session(), "cleaning", nxt, nxt, provider="Kevin Brooks")
+    assert again["slots"]
+
+
+
+def test_search_over_holiday_says_clinic_closed():
+    """14.12: «Are you open on December 24?» — бот предложил другие дни, не сказав «closed»."""
+    r = tools.find_available_slots(tools.Session(), "cleaning", "2026-12-24", "2026-12-24")
+    if date.today() > date(2026, 12, 24):  # тест с фиксированной датой; после неё — Новый год
+        r = tools.find_available_slots(tools.Session(), "cleaning", f"{date.today().year + 1}-01-01",
+                                       f"{date.today().year + 1}-01-01")
+    # слоты могут быть — это ближайший такой же день недели; главное, что «закрыто» сказано первым
+    assert all(not x["start"].startswith(("2026-12-24", "2027-01-01")) for x in r["slots"])
+    assert r["note"].startswith("The clinic is CLOSED on")
+
+
+
+def test_booking_summary_shows_formatted_checked_phone():
+    """14.12: сводка с «6744859898» → модель: «в номере 8 цифр, верно?». Показываем (674) 485-9898."""
+    s = tools.Session(turn=1, user_text="Alex Rivera, 674-485-98-98")
+    d = date.today() + timedelta(days=2)
+    while d.weekday() not in db.PROVIDER_DAYS["Maria Lopez, RDH"] or db.holiday_name(d):
+        d += timedelta(days=1)
+    r = tools.propose_booking(s, "cleaning", "Lopez", f"{d} 09:00", "Alex Rivera", "674-485-98-98")
+    assert r["summary"]["patient_phone"] == "(674) 485-9898" and r["summary"]["phone_checked"]
+
+
+
+def test_provider_off_day_is_stated():
+    """14.12 carter_not_friday: Dr. Carter не работает по пятницам — инструмент говорит это прямо."""
+    d = date.today() + timedelta(days=2)
+    while d.weekday() != 4 or db.holiday_name(d):
+        d += timedelta(days=1)
+    r = tools.find_available_slots(tools.Session(), "exam", str(d), str(d), provider="Carter")
+    assert r["note"].startswith("Dr. Emily Carter does not work on Friday")
+    assert "works Mon, Tue, Wed, Thu" in r["note"]
+
+
+
+def test_empty_single_day_returns_next_same_weekday_slots():
+    """14.12: «make it Thursday» → 24-е и 31-е закрыты. Инструмент сразу отдаёт слоты ближайшего
+    четверга со временем (7 января): бот их предлагает, под ответом кнопки."""
+    if date.today() > date(2026, 12, 24):
+        return  # тест на конкретные праздники 2026 года
+    r = tools.find_available_slots(tools.Session(), "cleaning", "2026-12-24", "2026-12-24",
+                                   provider="Kevin Brooks")
+    assert r["slots"] and all(x["start"].startswith("2027-01-07") for x in r["slots"])
+    assert r["note"].startswith("The clinic is CLOSED on 2026-12-24")
+    assert "next Thursday with free times, 2027-01-07" in r["note"]
+
+
+
+def test_no_same_weekday_substitution_for_today_or_emergency():
+    today = db.clinic_today()
+    r = tools.find_available_slots(tools.Session(), "emergency", str(today), str(today))
+    assert all(x["start"].startswith(str(today)) for x in r["slots"])

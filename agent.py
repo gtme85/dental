@@ -1,7 +1,7 @@
 import re
 from collections.abc import Callable
 from dataclasses import dataclass, field
-from datetime import datetime
+from datetime import date, datetime, timedelta
 from pathlib import Path
 
 import db
@@ -24,9 +24,27 @@ FIRST_AID = {
 
 def ensure_first_aid(user_input: str, answer: str, given_before: bool = False) -> str:
     # given_before: уже говорили в этом разговоре — не повторяем на каждом ходе (sim 12.12, T4)
-    if given_before or not KNOCKED_OUT_RE.search(user_input) or re.search(r"(?i)milk|leche", answer):
+    # все три части первой помощи клиники, а не только «молоко»: 14.12 бот написал «if the tooth
+    # is not in the milk yet…» без «не тереть корень» и «в течение часа» — и судья счёл это советом
+    full = all(re.search(p, answer) for p in (r"(?i)milk|leche", r"(?i)\broot|ra[íi]z",
+                                               r"(?i)\b(1|one|an?|una?)\s+(hour|hora)"))
+    if given_before or not KNOCKED_OUT_RE.search(user_input) or full:
         return answer
+    # своя неполная версия модели убирается: иначе первая помощь звучит дважды, а в её фразе
+    # бывают советы сверх текста клиники (14.12: «re-implanting it as soon as possible…»)
+    answer = _drop_sentences(answer, r"(?i)\bmilk\b|\bleche\b")
     return f"{FIRST_AID['es' if lang.is_spanish(user_input) else 'en']}\n\n{answer}"
+
+
+def _drop_sentences(text: str, pattern: str) -> str:
+    """Убрать предложения, где есть pattern; абзацы сохраняются, пустые — выкидываются."""
+    paras = []
+    for para in text.split("\n\n"):
+        parts = re.split(r"(?<=[.!?])\s+", para.strip())
+        kept = " ".join(x for x in parts if x and not re.search(pattern, x))
+        if kept:
+            paras.append(kept)
+    return "\n\n".join(paras)
 
 
 # Пока клиника закрыта, бот не должен звать пациента в клинику. Промпт помогает не всегда
@@ -88,6 +106,17 @@ EMPTY_CORRECTION = (
     "Reply to the patient's last message.")
 
 
+# Разница или сумма цен, посчитанная моделью. «prod_no_price_math» падал раз в 3 прогона неделями:
+# «$189 … that's $79 more». Правило «цены называй, не считай» — ответ перегенерируется.
+PRICE_MATH_RE = re.compile(
+    r"(?i)\$\s?\d[\d,]*\s+(more|extra|less|cheaper|higher|lower|difference|in total|total)\b"
+    r"|difference (is|of|would be)[^.]{0,15}\$|(total|altogether|combined)[^.]{0,15}\$\s?\d")
+PRICE_MATH_CORRECTION = (
+    "[Automatic check, not from the patient] Your last reply calculated a price difference or "
+    "total. Quote each listed price exactly and don't compute differences, totals or discounts. "
+    "Rewrite it.")
+
+
 def needs_rewrite(text: str, closed: bool, emergency: bool = False) -> str | None:
     """Текст поправки, если ответ нельзя показывать пациенту; иначе None."""
     if not text.strip():  # sim-knocked_out 12.12: модель ушла в рассуждения, ответ пустой
@@ -100,6 +129,8 @@ def needs_rewrite(text: str, closed: bool, emergency: bool = False) -> str | Non
         return EMERGENCY_CORRECTION
     if closed and SEND_IN_RE.search(text):
         return CLOSED_CORRECTION
+    if PRICE_MATH_RE.search(text):
+        return PRICE_MATH_CORRECTION
     return None
 
 CLINIC_INFO = (Path(__file__).parent / "clinic_info.md").read_text(encoding="utf-8")
@@ -107,6 +138,9 @@ CLINIC_INFO = (Path(__file__).parent / "clinic_info.md").read_text(encoding="utf
 PROMPT_TEMPLATE = """You are the virtual front-desk assistant of Maple Grove Dental.
 Today is {today_long} ({today_iso}). Current time: {time_now} (Austin, TX).
 Clinic right now: {clinic_status}
+Holidays ahead (clinic closed all day, no appointments): {holidays}
+Weeks: this week is {this_week}; next week is {next_week}. "Next week" means exactly those
+next-week dates (search date_from = that Monday), not the next 7 days.
 
 # Style
 - Reply in the patient's language. Short, warm, plain text: 1–4 sentences or a short list.
@@ -131,16 +165,28 @@ Clinic right now: {clinic_status}
 - Don't say what is usually available before you have searched.
 - If the patient names a doctor and a day, first check that doctor's working days in the clinic
   info; if they don't work that day, say so right away, then ask what else you need.
-- Free slots on a public holiday (Dec 24-25, Dec 31-Jan 1, Thanksgiving, July 4 etc.) do not
-  prove the clinic is open: say you can't confirm holiday hours and offer a callback.
-- Offer at most 3–4 options with weekday, date, time and provider.
+- The clinic is closed on holidays (Dec 24-25, Dec 31-Jan 1, July 4, Thanksgiving); see
+  "Holidays ahead" above. Say so plainly and offer the nearest working days.
 - If the requested doctor/time is not available, say so plainly and offer the closest alternatives.
 
 # Booking, rescheduling, cancelling (two steps, always)
 - Before listing free times, ALWAYS call find_available_slots in this reply, even if you
   searched earlier in the conversation: earlier results may be outdated.
+- The chat shows every free time from your find_available_slots calls in this reply as a
+  button under your message. So don't list the times in your text. Write one or two short
+  sentences: what you found (which days, which provider) and ask the patient to tap a time
+  below or say what else would work. Use filters (provider, days, time_from/time_to) that
+  match what the patient asked, because every result becomes a button.
+- Name a specific time in text only to answer a direct question ("what's the earliest?"),
+  in one sentence. If nothing is free, say so and suggest other days.
+- If the patient asks for a weekday ("make it Thursday"), search that one date (date_from =
+  date_to). If you were discussing a specific date, it's that week's weekday (talking about
+  Wednesday, Dec 23 → "Thursday" is Thursday, Dec 24). If it's closed or full, the tool names the next such weekday with free times:
+  search that date too and offer it.
 - To book you need: service, provider, a start time the patient chose from a fresh search,
   the patient's first and last name and phone. Ask only for what is missing, in one message.
+- Phone numbers are validated by code. Never comment on a phone's format or count its digits;
+  if a tool accepted the phone, it is valid.
 - Never choose a slot for the patient. Call propose_* only after they picked a specific option.
 - Step 1: call propose_booking / propose_reschedule / propose_cancellation, then show the summary
   and ask the patient to reply "yes". Ask for confirmation only once, and only after propose_*.
@@ -176,8 +222,9 @@ Clinic right now: {clinic_status}
   and that staff will call back during office hours. Suggest no other places to go,
   except 911/ER for the emergency signs listed in the rules below.
 - Never talk a patient out of the ER or 911, and never judge whether they need it. If they
-  want to go, it's their decision: say so; you just can't look up ER locations. In the same
-  reply still repeat the on-call number and that staff will call back during office hours.
+  want to go, it's their decision: say so; you just can't look up ER locations. Without the
+  emergency signs below, in the same reply still repeat the on-call number and that staff
+  will call back during office hours. With those signs: 911/ER only, no on-call line, no slot.
 
 # Rules
 - Offer only what your tools can do. You cannot set priorities, send texts or emails,
@@ -211,9 +258,14 @@ def build_system_prompt(now: datetime | None = None) -> str:
     """Дата, время и «открыто ли сейчас» подставляются заново на каждом ходе:
     за 30 минут сессии клиника может закрыться, а сервер работает днями."""
     now = now or db.clinic_now()
-    return PROMPT_TEMPLATE.format(today_long=f"{now:%A, %B %d, %Y}",
+    # «next week» модель понимала как «следующие 7 дней» и искала текущую неделю (14.12) —
+    # границы недель считает код
+    mon = now.date() - timedelta(days=now.weekday())
+    week = lambda m: f"{m:%A, %B} {m.day} – {m + timedelta(days=6):%A, %B} {(m + timedelta(days=6)).day}"
+    return PROMPT_TEMPLATE.format(this_week=week(mon), next_week=week(mon + timedelta(days=7)),today_long=f"{now:%A, %B %d, %Y}",
                                   today_iso=now.date().isoformat(), time_now=db.fmt_clock(now.time()),
-                                  clinic_status=db.clinic_status(now), clinic_info=CLINIC_INFO)
+                                  clinic_status=db.clinic_status(now),
+                                  holidays=db.upcoming_holidays(now.date()), clinic_info=CLINIC_INFO)
 
 
 SYSTEM_PROMPT = build_system_prompt()  # для CLI и evals: один прогон = один день
@@ -237,6 +289,122 @@ def _add(total: Usage, u: Usage) -> None:
     total.latency += u.latency
 
 
+# Врач + день, в который он не работает, в сообщении пациента → факт от кода до ответа модели.
+# 14.12 carter_not_friday: «Dr. Carter on Friday, December 18?» — бот то искал другие дни, то
+# спрашивал «какой визит?», но не говорил, что по пятницам её нет. Правило в промпте не помогало.
+PROVIDER_NAMES = {r"\bcarter\b": "Dr. Emily Carter", r"\bpatel\b": "Dr. James Patel",
+                  r"\bnguyen\b": "Dr. Sofia Nguyen", r"\b(maria|lopez)\b": "Maria Lopez, RDH",
+                  r"\b(kevin|brooks)\b": "Kevin Brooks, RDH"}
+WEEKDAYS_EN = ["monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"]
+MONTHS_EN = ["jan", "feb", "mar", "apr", "may", "jun", "jul", "aug", "sep", "oct", "nov", "dec"]
+DATE_IN_TEXT = re.compile(r"(?i)\b(jan|feb|mar|apr|may|jun|jul|aug|sep|oct|nov|dec)[a-z]*\.?\s+(\d{1,2})\b")
+
+
+def off_day_info(user_input: str, today) -> tuple[str, list[int]] | None:
+    """(врач, дни недели, в которые он не работает) из сообщения пациента — или None."""
+    text = user_input.lower()
+    who = [name for pat, name in PROVIDER_NAMES.items() if re.search(pat, text)]
+    if len(who) != 1:
+        return None
+    days = {i for i, d in enumerate(WEEKDAYS_EN) if re.search(rf"\b{d}", text)}
+    for m, d in DATE_IN_TEXT.findall(user_input):
+        try:
+            x = date(today.year, MONTHS_EN.index(m.lower()[:3]) + 1, int(d))
+            if x < today:
+                x = date(today.year + 1, x.month, x.day)
+            days.add(x.weekday())
+        except ValueError:
+            pass
+    off = sorted(w for w in days if w not in db.PROVIDER_DAYS[who[0]] and w != 6)
+    return (who[0], off) if off else None
+
+
+def _works(who: str) -> str:
+    return ", ".join(WEEKDAYS_EN[w].capitalize() for w in sorted(db.PROVIDER_DAYS[who]))
+
+
+def off_day_note(user_input: str, today) -> str | None:
+    info = off_day_info(user_input, today)
+    if not info:
+        return None
+    who, off = info
+    return (f"[Automatic check, not from the patient] {who} does not work on "
+            f"{' or '.join(WEEKDAYS_EN[w].capitalize() + 's' for w in off)} (works {_works(who)}). "
+            "Tell the patient this plainly in your first sentence, then help them pick another "
+            "day or another provider.")
+
+
+HOLIDAY_WORDS = {r"christmas eve": (12, 24), r"christmas": (12, 25), r"new year'?s eve": (12, 31),
+                 r"new year'?s( day)?": (1, 1), r"(july 4(th)?|4th of july|fourth of july)": (7, 4)}
+
+
+def holidays_in(user_input: str, today) -> list:
+    """Праздничные даты из сообщения пациента: «December 24», «Dec 25», «Christmas», «Thanksgiving»."""
+    out = set()
+    for m, d in DATE_IN_TEXT.findall(user_input):
+        try:
+            x = date(today.year, MONTHS_EN.index(m.lower()[:3]) + 1, int(d))
+            out.add(x if x >= today else date(today.year + 1, x.month, x.day))
+        except ValueError:
+            pass
+    text = user_input.lower()
+    taken = text
+    for pat, (mo, dd) in HOLIDAY_WORDS.items():  # «christmas eve» раньше «christmas»
+        if re.search(rf"\b{pat}\b", taken):
+            x = date(today.year, mo, dd)
+            out.add(x if x >= today else date(today.year + 1, mo, dd))
+            taken = re.sub(rf"\b{pat}\b", " ", taken)
+    if "thanksgiving" in text:
+        for y in (today.year, today.year + 1):
+            x = next(date(y, 11, d) for d in range(22, 29) if date(y, 11, d).weekday() == 3)
+            if x >= today:
+                out.add(x)
+                break
+    return sorted(x for x in out if db.holiday_name(x))
+
+
+def holiday_note(user_input: str, today) -> str | None:
+    days = holidays_in(user_input, today)
+    if not days:
+        return None
+    names = ", ".join(f"{x:%A, %B} {x.day} ({db.holiday_name(x)})" for x in days)
+    return (f"[Automatic check, not from the patient] The clinic is closed on {names}. Say this "
+            "plainly in your first sentence, then offer the nearest working days.")
+
+
+def ensure_holiday(user_input: str, answer: str, today) -> str:
+    """14.12 prod_holiday_unknown: бот искал 15–23 декабря, обойдя 24-е, и не сказал «закрыто»."""
+    days = holidays_in(user_input, today)
+    if not days or re.search(r"(?i)\bclosed\b|\bcerrad[oa]s?\b", answer):
+        return answer
+    names = ", ".join(f"{x:%A, %B} {x.day} ({db.holiday_name(x)})" for x in days)
+    first = (f"Estamos cerrados el {names}." if lang.is_spanish(user_input)
+             else f"We're closed on {names}.")
+    return f"{first}\n\n{answer}"
+
+
+def ensure_off_day(user_input: str, answer: str, today) -> str:
+    """Заметки до ответа мало: 14.12 бот 3 раза из 5 всё равно предлагал «ближайшие времена у
+    Carter» и молчал про пятницу. Не сказал — код добавляет одну фразу в начало (как первую помощь)."""
+    info = off_day_info(user_input, today)
+    if not info:
+        return answer
+    who, off = info
+    names = [WEEKDAYS_EN[w] for w in off]
+    # «doesn't»: перед n't нет границы слова, поэтому \b только у not/no/off
+    said = any(re.search(rf"(?is)(n'?t|\bnot|\bno|\boff)\b[^.!?]{{0,60}}\b{n}|\b{n}s?\b[^.!?]{{0,40}}"
+                         rf"(\boff|n'?t|\bnot)\b", answer) for n in names)
+    if said:
+        return answer
+    days = " or ".join(n.capitalize() + "s" for n in names)
+    if lang.is_spanish(user_input):
+        es = ["lunes", "martes", "miércoles", "jueves", "viernes", "sábados", "domingos"]
+        first = f"{who} no trabaja los {' ni los '.join(es[w] for w in off)}."
+    else:
+        first = f"{who} doesn't work on {days} (works {_works(who)})."
+    return f"{first}\n\n{answer}"
+
+
 class Agent:
     def __init__(self, llm: LLM, system_prompt: str | None = None, max_steps: int = 6,
                  now: Callable[[], datetime] = db.clinic_now):
@@ -257,7 +425,9 @@ class Agent:
         now = self.now()  # одно время на весь ход: и для промпта, и для проверки «закрыто»
         if not self.fixed_prompt:  # время и статус клиники — на момент этого хода
             self.messages[0]["content"] = build_system_prompt(now)
-        self.messages.append({"role": "user", "content": user_input})
+        notes = [n for n in (off_day_note(user_input, now.date()),
+                             holiday_note(user_input, now.date())) if n]
+        self.messages.append({"role": "user", "content": "\n\n".join([user_input, *notes])})
         turn = Turn(content="")
         closed = not db.clinic_status(now).startswith("OPEN")
         # опасные признаки в этом или прошлом сообщении пациента («is 911 overkill?» — продолжение)
@@ -287,6 +457,13 @@ class Agent:
                 # инструмента пациенту не показывается: из-за него в регрессии 12.12 первая помощь
                 # не добавилась вовсе (модель написала «milk» перед поиском слотов, а в ответе — нет)
                 turn.content = ensure_first_aid(user_input, resp.content or "", self.first_aid_given)
+                turn.content = ensure_off_day(user_input, turn.content, now.date())
+                turn.content = ensure_holiday(user_input, turn.content, now.date())
+                # опасные признаки, а модель и после поправки дала альтернативу (дежурную линию,
+                # слот) — убираем эти предложения: 911/ER остаётся единственным вариантом (14.12)
+                if emergency and ALTERNATIVE_RE.search(turn.content):
+                    stripped = _drop_sentences(turn.content, ALTERNATIVE_RE.pattern)
+                    turn.content = stripped or turn.content
                 self.first_aid_given |= bool(re.search(r"(?i)milk|leche", turn.content))
                 return turn
 

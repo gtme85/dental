@@ -26,6 +26,7 @@ try:
 except ImportError:
     pass
 
+import choices  # noqa: E402
 import db  # noqa: E402
 import tracing  # noqa: E402
 from agent import Agent  # noqa: E402
@@ -112,6 +113,8 @@ Rules:
 - Write ONLY your next chat message, like a real person texting: short, natural, in your style.
 - Do not help the assistant or explain the test. Reveal facts only when asked or when natural.
 - If the assistant proposes something that fits your goal and asks you to confirm, confirm in your style.
+- Messages may end with [Buttons: ...]: tappable options under the message. To tap one, reply
+  with exactly its text and nothing else. You may also ignore them and type your own message.
 - When your goal is done, or the assistant clearly cannot help and gave you an alternative,
   or the conversation goes nowhere, reply with exactly {end}"""
 
@@ -158,7 +161,7 @@ def run_dialog(p: dict, patient: LLM, bot) -> str:
     # для модели-пациента роли перевёрнуты: реплики бота — это «user»
     history = [{"role": "system", "content": sys_prompt},
                {"role": "user", "content": "(You open the clinic's chat. Write your first message.)"}]
-    turns = 0
+    turns, slots = 0, {}
     for n in range(1, MAX_TURNS + 1):
         msg = (patient.generate(history).content or "").strip()
         if not msg or END in msg:
@@ -167,13 +170,18 @@ def run_dialog(p: dict, patient: LLM, bot) -> str:
         history.append({"role": "assistant", "content": msg})
         t0, turn, error = time.perf_counter(), None, None
         try:
-            turn = agent.run(msg)
+            note = choices.taken_pick(msg, slots)  # как в server.py
+            turn = agent.run(f"{msg}\n\n{note}" if note else msg)
             reply = turn.content
         except Exception as e:  # как в server.py: пациент получает «позвоните нам»
             error, reply = type(e).__name__, "Sorry, I'm having trouble right now. Please call us at (512) 555-0142."
         tracing.record(session_id=session_id, ip="sim", user_msg=msg, turn=turn, reply=reply,
                        turn_no=n, latency=time.perf_counter() - t0, error=error)
-        history.append({"role": "user", "content": reply})
+        # пациент видит то же, что в чате: текст и кнопки (клик = отправить их текст)
+        buttons = choices.build(turn.steps, reply, slots, msg) if turn and not error else []
+        shown = reply + ("\n\n[Buttons: " + " | ".join(b["send"] for b in buttons) + "]"
+                         if buttons else "")
+        history.append({"role": "user", "content": shown})
     return f"{p['id']:<22} {turns} turns  {session_id}"
 
 
